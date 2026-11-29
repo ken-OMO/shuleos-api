@@ -2,7 +2,10 @@
 
 namespace App\Http\Middleware;
 
+use App\Http\Controllers\Api\AuthController;
 use App\Services\Auth\AuthContextService;
+use App\Services\Auth\AuthenticationJwtClaims;
+use App\Services\Auth\PlatformSessionService;
 use Closure;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\AuthenticationException;
@@ -13,30 +16,52 @@ use Symfony\Component\HttpFoundation\Response;
 
 class JwtMiddleware
 {
-    public function __construct(private AuthContextService $authContext) {}
+    public function __construct(
+        private AuthContextService $authContext,
+        private PlatformSessionService $platformSessions
+    ) {}
 
     public function handle(Request $request, Closure $next): Response
     {
         try {
 
-            if (! $user = JWTAuth::parseToken()->authenticate()) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'User not found',
-                ], 404);
-            }
+            JWTAuth::unsetToken();
+            JWTAuth::customClaims([]);
+            JWTAuth::manager()->setRefreshFlow(false)->customClaims([]);
+            JWTAuth::factory()->setRefreshFlow(false)->customClaims([])->emptyClaims();
 
-            $tokenSchool = JWTAuth::parseToken()->getPayload()->get('school_id');
-            if ($tokenSchool !== $user->school_id) {
+            JWTAuth::parseToken();
+
+            $token = JWTAuth::getToken();
+
+            // Reject malformed claims before vendor parsing.
+            $claims = AuthenticationJwtClaims::fromUnverifiedToken((string) $token);
+
+            AuthenticationJwtClaims::assertValidIdentity($claims);
+
+            // Verify the exact token before resolving any account.
+            JWTAuth::setToken($token)->getPayload();
+
+            if (! $user = JWTAuth::setToken($token)->authenticate()) {
                 throw new AuthenticationException('Unauthenticated.');
             }
 
-            $generation = (int) (JWTAuth::parseToken()->getPayload()->get('auth_generation') ?? 1);
-            if ($generation !== (int) ($user->auth_generation ?: 1)) {
-                throw new AuthenticationException('Unauthenticated.');
-            }
+            AuthenticationJwtClaims::assertMatchesUser($claims, $user);
 
             $this->authContext->assertAccessible($user);
+
+            if ($user->school_id === null) {
+                $this->platformSessions->requireActive(
+                    $user,
+                    $claims['jti']
+                );
+            }
+            if (($user->requiresPasswordReset()
+                || $user->temporaryPasswordExpired())
+                && ! $this->isLogoutRequest($request)) {
+                throw new AuthenticationException('Unauthenticated.');
+            }
+
             $request->setUserResolver(fn () => $user);
 
         } catch (AuthorizationException) {
@@ -55,5 +80,15 @@ class JwtMiddleware
         }
 
         return $next($request);
+    }
+
+    private function isLogoutRequest(Request $request): bool
+    {
+        $route = $request->route();
+
+        return $route !== null
+            && $request->isMethod('POST')
+            && $route->uri() === 'api/auth/logout'
+            && $route->getActionName() === AuthController::class.'@logout';
     }
 }

@@ -11,6 +11,7 @@ use App\Services\Administrator\AdministratorImportService;
 use App\Services\Administrator\Operations\AdministratorIntegrationService;
 use App\Services\Administrator\Operations\AdministratorRecoveryService;
 use App\Services\Attendance\AttendanceIntelligenceService;
+use App\Services\Auth\AuthenticationAuditRecovery;
 use App\Services\Boarding\BoardingReportingSchedulerService;
 use App\Services\Communication\CommunicationDigestService;
 use App\Services\Communication\CommunicationSandboxSmokeService;
@@ -31,6 +32,27 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schedule;
 use Illuminate\Support\Str;
 use Symfony\Component\Console\Command\Command;
+
+Artisan::command('auth:audit-replay {--limit=100}', function (AuthenticationAuditRecovery $recovery): int {
+    $limit = filter_var($this->option('limit'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 1000]]);
+    if ($limit === false) {
+        $this->error('Audit replay limit must be between 1 and 1000.');
+
+        return 1;
+    }
+
+    try {
+        $result = $recovery->replay($limit);
+    } catch (Throwable) {
+        $this->error('Authentication audit replay unavailable.');
+
+        return 1;
+    }
+
+    $this->info("Authentication audit replay: {$result['replayed']} acknowledged, {$result['failed']} failed.");
+
+    return $result['failed'] === 0 ? 0 : 1;
+})->purpose('Replay retained optional authentication audit events');
 
 Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());

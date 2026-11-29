@@ -39,7 +39,7 @@ class AdministratorPortalService
             'subscription' => $subscription, 'active_users_by_role' => $this->usersByRole($schoolId),
             'learner_count' => $this->count('learners', $schoolId), 'teacher_count' => $this->count('teachers', $schoolId),
             'current_academic_year' => $this->current('academic_years', $schoolId), 'current_term' => $this->current('terms', $schoolId),
-            'pending_user_actions' => DB::table('users')->where('school_id', $schoolId)->where(fn ($q) => $q->where('active', false)->orWhereNotNull('account_locked_until'))->count(),
+            'pending_user_actions' => DB::table('users')->where('school_id', $schoolId)->where('is_deleted', false)->where(fn ($q) => $q->where('active', false)->orWhere('account_locked_until', '>', now()))->count(),
             'pending_imports' => DB::table('administrator_imports')->where('school_id', $schoolId)->whereIn('status', ['previewed', 'queued', 'processing'])->count(),
             'critical_alerts' => DB::table('administrator_alerts')->where('school_id', $schoolId)->where('status', 'open')->where('severity', 'critical')->count(),
             'queue_health' => ['pending' => Schema::hasTable('jobs') ? DB::table('jobs')->count() : 0, 'failed' => Schema::hasTable('failed_jobs') ? DB::table('failed_jobs')->count() : 0],

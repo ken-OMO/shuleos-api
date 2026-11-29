@@ -60,6 +60,9 @@ class AdministratorUserService
                 'last_name' => strip_tags($data['last_name']), 'password_hash' => Hash::make(Str::random(64)),
                 'active' => false, 'first_login' => true, 'force_password_reset_at' => now(), 'auth_generation' => 1,
             ]);
+            if (! $user->fresh()) {
+                throw new \RuntimeException('Administrator user creation was not persisted.');
+            }
             $this->audit->record($actor, 'administrator_user_created', 'users', $user->id, [], ['role_id' => $role->id, 'active' => false]);
 
             return $user->load('role:id,role_name');
@@ -68,21 +71,23 @@ class AdministratorUserService
 
     public function update(User $actor, string $id, array $data): User
     {
-        $this->access->require($actor, 'update_school_users');
-        $target = $this->access->user($actor, $id);
-        if ($target->requires_school_code && (array_key_exists('email', $data) || array_key_exists('username', $data))) {
-            throw ValidationException::withMessages(['identity' => 'Invited email identities cannot be changed through profile updates.']);
-        }
+        return DB::transaction(function () use ($actor, $id, $data): User {
+            $this->access->require($actor, 'update_school_users');
+            $target = $this->lockTarget($this->access->user($actor, $id));
+            if ($target->requires_school_code && (array_key_exists('email', $data) || array_key_exists('username', $data))) {
+                throw ValidationException::withMessages(['identity' => 'Invited email identities cannot be changed through profile updates.']);
+            }
 
-        if (isset($data['role_id'])) {
-            $this->role($actor, $data['role_id']);
-        }
-        $allowed = ['role_id', 'username', 'first_name', 'middle_name', 'last_name', 'email', 'phone'];
-        $old = $target->only($allowed);
-        $target->update(collect($data)->only($allowed)->map(fn ($value) => is_string($value) ? strip_tags($value) : $value)->all());
-        $this->audit->record($actor, 'administrator_user_updated', 'users', $target->id, $old, $target->fresh()->only($allowed));
+            if (isset($data['role_id'])) {
+                $this->role($actor, $data['role_id']);
+            }
+            $allowed = ['role_id', 'username', 'first_name', 'middle_name', 'last_name', 'email', 'phone'];
+            $old = $target->only($allowed);
+            $this->persistUserMutation($target, collect($data)->only($allowed)->map(fn ($value) => is_string($value) ? strip_tags($value) : $value)->all());
+            $this->audit->record($actor, 'administrator_user_updated', 'users', $target->id, $old, $target->only($allowed));
 
-        return $target->fresh()->load('role:id,role_name');
+            return $target->load('role:id,role_name');
+        });
     }
 
     public function action(User $actor, string $id, string $action, array $details = []): User
@@ -104,26 +109,172 @@ class AdministratorUserService
                 abort_unless($target->active && ! $target->suspended_at, 409, 'This account is already inactive.');
                 $this->assertNotLastAdministrator($actor, $target);
 
-                $target->update(['active' => false, 'suspended_at' => now(), 'auth_generation' => $target->auth_generation + 1]);
+                $this->persistUserMutation($target, ['active' => false, 'suspended_at' => now(), 'auth_generation' => $target->auth_generation + 1]);
                 $this->audit->record($actor, 'administrator_user_suspend', 'users', $target->id,
                     ['active' => true], ['active' => false, 'action' => 'suspend', ...$details], (string) $target->school_id);
 
                 return $target->fresh()->load('role:id,role_name');
             });
-        } elseif ($action === 'activate') {
-            $target->update(['active' => true, 'suspended_at' => null]);
         } elseif ($action === 'unlock') {
-            $target->update(['failed_login_attempts' => 0, 'account_locked_until' => null]);
-        } elseif ($action === 'force-password-reset') {
-            $target->update(['force_password_reset_at' => now(), 'first_login' => true, 'auth_generation' => $target->auth_generation + 1]);
-        } elseif ($action === 'revoke-sessions') {
-            $target->update(['auth_generation' => $target->auth_generation + 1]);
-        } elseif ($action === 'revoke-devices') {
-            $this->revokeDevices($target);
-        }
-        $this->audit->record($actor, 'administrator_user_'.$action, 'users', $target->id, [], ['action' => $action]);
+            $connection = DB::connection();
 
-        return $target->fresh()->load('role:id,role_name');
+            if (
+                $connection->getDriverName() !== 'pgsql'
+                || (new User)->getConnection() !== $connection
+                || $actor->getConnection() !== $connection
+                || $target->getConnection() !== $connection
+            ) {
+                throw new \RuntimeException('Unlock connection mismatch.');
+            }
+
+            return $connection->transaction(function () use ($actor, $target, $connection): User {
+                $pdo = $connection->getPdo();
+                $level = $connection->transactionLevel();
+
+                $assertConnection = static function () use ($connection, $pdo, $level): void {
+                    if (
+                        DB::connection() !== $connection
+                        || (new User)->getConnection() !== $connection
+                        || $connection->getPdo() !== $pdo
+                        || ! $pdo->inTransaction()
+                        || $level < 1
+                        || $connection->transactionLevel() !== $level
+                    ) {
+                        throw new \RuntimeException('Unlock transaction binding lost.');
+                    }
+                };
+
+                $assertConnection();
+                $isolation = $connection->selectOne('SHOW transaction_isolation', [], false);
+                if ($isolation->transaction_isolation !== 'read committed') {
+                    throw new \RuntimeException('Unlock requires read committed isolation.');
+                }
+
+                // Protect the school lifecycle and all authorization grants until commit.
+                $connection->table('schools')->where('id', $target->school_id)->sharedLock()->first();
+
+                $lockedUsers = User::on($connection->getName())
+                    ->useWritePdo()
+                    ->where('school_id', $target->school_id)
+                    ->where('is_deleted', false)
+                    ->whereIn('id', [$actor->id, $target->id])
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('id');
+
+                $actor = $lockedUsers->get($actor->id);
+                abort_unless($actor instanceof User, 403);
+
+                // Include absent grants; do not wait for grant writers while holding user locks.
+                $connection->statement('LOCK TABLE permissions, role_permissions, roles, user_roles IN SHARE MODE NOWAIT');
+                $assertConnection();
+                $this->access->require($actor, 'unlock_school_users');
+
+                $target = $this->access->user($actor, $target->id);
+
+                $lockedTarget = $lockedUsers->get($target->id);
+                abort_unless($lockedTarget instanceof User, 404);
+
+                $before = [
+                    'failed_login_attempts' => (int) $lockedTarget->failed_login_attempts,
+                    'account_locked_until' => $lockedTarget->account_locked_until?->toISOString(),
+                ];
+
+                $assertConnection();
+
+                if (
+                    $actor->getConnection() !== $connection
+                    || $lockedTarget->getConnection() !== $connection
+                ) {
+                    throw new \RuntimeException('Unlock model connection mismatch.');
+                }
+
+                if ($lockedTarget->forceFill([
+                    'failed_login_attempts' => 0,
+                    'account_locked_until' => null,
+                ])->save() !== true) {
+                    throw new \RuntimeException('Account unlock persistence failed.');
+                }
+
+                $assertConnection();
+
+                $persisted = User::on($connection->getName())
+                    ->useWritePdo()
+                    ->whereKey($lockedTarget->id)
+                    ->where('school_id', $lockedTarget->school_id)
+                    ->where('is_deleted', false)
+                    ->firstOrFail();
+
+                if (
+                    $persisted->failed_login_attempts === null
+                    || (int) $persisted->failed_login_attempts !== 0
+                    || $persisted->account_locked_until !== null
+                ) {
+                    throw new \RuntimeException('Account unlock state verification failed.');
+                }
+
+                $assertConnection();
+
+                $this->audit->record(
+                    $actor,
+                    'administrator_user_unlock',
+                    'users',
+                    $lockedTarget->id,
+                    $before,
+                    [
+                        'action' => 'unlock',
+                        'failed_login_attempts' => 0,
+                        'account_locked_until' => null,
+                    ],
+                    (string) $lockedTarget->school_id
+                );
+
+                $assertConnection();
+
+                $result = $persisted->load('role:id,role_name');
+
+                $assertConnection();
+
+                return $result;
+            }, 3);
+        }
+
+        return DB::transaction(function () use ($actor, $target, $action): User {
+            $target = $this->lockTarget($target);
+            match ($action) {
+                'activate' => $this->persistUserMutation($target, ['active' => true, 'suspended_at' => null]),
+                'force-password-reset' => $this->persistUserMutation($target, [
+                    'force_password_reset_at' => now(), 'first_login' => true, 'auth_generation' => $target->auth_generation + 1,
+                ]),
+                'revoke-sessions' => $this->persistUserMutation($target, ['auth_generation' => $target->auth_generation + 1]),
+                'revoke-devices' => $this->revokeDevices($target),
+            };
+            $this->audit->record($actor, 'administrator_user_'.$action, 'users', $target->id, [], ['action' => $action]);
+
+            return $target->load('role:id,role_name');
+        });
+    }
+
+    private function lockTarget(User $target): User
+    {
+        return User::query()->where('school_id', $target->school_id)
+            ->where('is_deleted', false)->lockForUpdate()->findOrFail($target->id);
+    }
+
+    private function persistUserMutation(User $target, array $attributes): void
+    {
+        $target->fill($attributes);
+        $expected = $target->getDirty();
+        if (! $target->save()) {
+            throw new \RuntimeException('Administrator user mutation failed.');
+        }
+        $target->refresh();
+        foreach ($expected as $key => $value) {
+            if ($target->getRawOriginal($key) !== $value) {
+                throw new \RuntimeException('Administrator user mutation was not persisted.');
+            }
+        }
     }
 
     public function assignSecondaryRole(User $actor, string $userId, string $roleId): User
@@ -311,7 +462,12 @@ class AdministratorUserService
     {
         foreach (['parent_portal_devices', 'teacher_portal_devices', 'learner_portal_devices', 'leadership_portal_devices'] as $table) {
             if (DB::getSchemaBuilder()->hasTable($table)) {
-                DB::table($table)->where('school_id', $target->school_id)->where('user_id', $target->id)->update(['push_token_encrypted' => null, 'push_enabled' => false, 'revoked_at' => now(), 'updated_at' => now()]);
+                $devices = DB::table($table)->where('school_id', $target->school_id)->where('user_id', $target->id);
+                $ids = (clone $devices)->orderBy('id')->lockForUpdate()->pluck('id');
+                if ($ids->isNotEmpty() && $devices->whereIn('id', $ids)
+                    ->update(['push_token_encrypted' => null, 'push_enabled' => false, 'revoked_at' => now(), 'updated_at' => now()]) !== $ids->count()) {
+                    throw new \RuntimeException('Administrator device revocation was not persisted.');
+                }
             }
         }
     }

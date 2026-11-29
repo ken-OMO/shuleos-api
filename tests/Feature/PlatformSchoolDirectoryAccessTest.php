@@ -9,10 +9,12 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use PHPOpenSourceSaver\JWTAuth\Facades\JWTAuth;
 use RuntimeException;
+use Tests\Support\Auth\AuthenticatesPlatformSessions;
 use Tests\TestCase;
 
 class PlatformSchoolDirectoryAccessTest extends TestCase
 {
+    use AuthenticatesPlatformSessions;
     use DatabaseTransactions;
 
     private string $platformRoleId;
@@ -46,9 +48,7 @@ class PlatformSchoolDirectoryAccessTest extends TestCase
 
         $user = $this->platformOwner();
 
-        $token = JWTAuth::fromUser(
-            $user
-        );
+        $token = $this->issuePlatformBusinessToken($user, 'Correct#Password99');
 
         $this
             ->withToken($token)
@@ -62,9 +62,7 @@ class PlatformSchoolDirectoryAccessTest extends TestCase
 
         $user = $this->platformOwner();
 
-        $token = JWTAuth::fromUser(
-            $user
-        );
+        $token = $this->issuePlatformBusinessToken($user, 'Correct#Password99');
 
         $this
             ->withToken($token)
@@ -166,6 +164,49 @@ class PlatformSchoolDirectoryAccessTest extends TestCase
                 "Route [{$uri}] must not use TenantMiddleware."
             );
         }
+    }
+
+    public function test_br16_platform_school_existence_is_not_disclosed_before_authentication(): void
+    {
+        $existing = $this->school();
+        $missing = (string) Str::uuid();
+        $this->assertNotSame($existing, $missing);
+        $this->assertDatabaseHas('schools', ['id' => $existing, 'is_deleted' => false]);
+        $this->assertDatabaseMissing('schools', ['id' => $missing]);
+        $prefix = '/api/admin/platform/schools/';
+        $expected = ['success' => false, 'message' => 'Unauthenticated.'];
+
+        $anonymousExisting = $this->getJson($prefix.$existing)->assertUnauthorized()->assertExactJson($expected);
+        $anonymousMissing = $this->getJson($prefix.$missing)->assertUnauthorized()->assertExactJson($expected);
+        $this->assertSame($anonymousExisting->getContent(), $anonymousMissing->getContent());
+
+        foreach (['access_administrator_portal', 'access_platform_administration', 'manage_school_lifecycle'] as $name) {
+            $permission = DB::table('permissions')->where('permission_name', $name)->value('id');
+            if (! $permission) {
+                $permission = (string) Str::uuid();
+                DB::table('permissions')->insert(['id' => $permission, 'permission_name' => $name, 'module_name' => 'administrator_portal', 'created_at' => now()]);
+            }
+            DB::table('role_permissions')->insertOrIgnore(['id' => (string) Str::uuid(), 'role_id' => $this->platformRoleId, 'permission_id' => $permission, 'created_at' => now()]);
+        }
+        $owner = $this->platformOwner();
+        $token = $this->issuePlatformBusinessToken($owner, 'Correct#Password99');
+        $parts = explode('.', $token);
+        $this->assertCount(3, $parts);
+        $this->assertNotSame('', $parts[2]);
+        $signature = $parts[2];
+        $parts[2] = ($signature[0] === 'A' ? 'B' : 'A').substr($signature, 1);
+        $invalid = implode('.', $parts);
+        $this->assertNotSame($token, $invalid);
+        $this->assertSame(array_slice(explode('.', $token), 0, 2), array_slice(explode('.', $invalid), 0, 2));
+
+        $invalidExisting = $this->withToken($invalid)->getJson($prefix.$existing)->assertUnauthorized()->assertExactJson($expected);
+        $invalidMissing = $this->withToken($invalid)->getJson($prefix.$missing)->assertUnauthorized()->assertExactJson($expected);
+        $this->assertSame($invalidExisting->getContent(), $invalidMissing->getContent());
+        $this->assertSame($anonymousExisting->getContent(), $invalidExisting->getContent());
+
+        $this->withToken($token)->getJson($prefix.$existing)->assertOk()
+            ->assertJsonPath('success', true)->assertJsonPath('data.id', $existing);
+        $this->withToken($token)->getJson($prefix.$missing)->assertNotFound();
     }
 
     private function platformOwner(): User

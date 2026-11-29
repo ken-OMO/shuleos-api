@@ -37,15 +37,21 @@ class AdministratorProviderConfigurationService
         if ($rotate) {
             $values['rotated_at'] = now();
         }
-        if ($existing) {
-            DB::table('administrator_provider_configurations')->where('id', $existing->id)->update($values);
-            $id = $existing->id;
-        } else {
-            $id = (string) Str::uuid();
-            DB::table('administrator_provider_configurations')->insert($values + ['id' => $id, 'created_at' => now()]);
-        }
-        DB::table('administrator_provider_configuration_history')->insert(['id' => (string) Str::uuid(), 'configuration_id' => $id, 'actor_user_id' => $user->id, 'action' => $rotate ? 'rotated' : 'updated', 'provider' => $data['provider'], 'secret_present' => (bool) $values['secret_present'], 'created_at' => now()]);
-        $this->audit->record($user, 'administrator_provider_'.($rotate ? 'rotated' : 'updated'), 'administrator_provider_configurations', $id, [], ['category' => $category, 'provider' => $data['provider'], 'secret_present' => (bool) $values['secret_present']]);
+        DB::transaction(function () use ($user, $category, $data, $rotate, $existing, $values): void {
+            $id = $existing->id ?? (string) Str::uuid();
+            $table = DB::table('administrator_provider_configurations');
+            $written = $existing
+                ? $table->where('id', $id)->where('version', $existing->version)->update($values)
+                : $table->insertOrIgnore($values + ['id' => $id, 'created_at' => now()]);
+            if ($written !== 1 || DB::table('administrator_provider_configuration_history')->insertOrIgnore([
+                'id' => (string) Str::uuid(), 'configuration_id' => $id, 'actor_user_id' => $user->id,
+                'action' => $rotate ? 'rotated' : 'updated', 'provider' => $data['provider'],
+                'secret_present' => (bool) $values['secret_present'], 'created_at' => now(),
+            ]) !== 1) {
+                throw new \RuntimeException('Administrator provider mutation was not persisted.');
+            }
+            $this->audit->record($user, 'administrator_provider_'.($rotate ? 'rotated' : 'updated'), 'administrator_provider_configurations', $id, [], ['category' => $category, 'provider' => $data['provider'], 'secret_present' => (bool) $values['secret_present']]);
+        });
 
         return $this->index($user, $category);
     }
@@ -54,8 +60,13 @@ class AdministratorProviderConfigurationService
     {
         $this->access->platform($user, 'manage_provider_configuration');
         $row = DB::table('administrator_provider_configurations')->where('category', $category)->firstOrFail();
-        DB::table('administrator_provider_configurations')->where('id', $row->id)->update(['enabled' => false, 'updated_by' => $user->id, 'updated_at' => now()]);
-        $this->audit->record($user, 'administrator_provider_disabled', 'administrator_provider_configurations', $row->id, [], ['category' => $category]);
+        DB::transaction(function () use ($user, $category, $row): void {
+            if (DB::table('administrator_provider_configurations')->where('id', $row->id)
+                ->update(['enabled' => false, 'updated_by' => $user->id, 'updated_at' => now()]) !== 1) {
+                throw new \RuntimeException('Administrator provider mutation was not persisted.');
+            }
+            $this->audit->record($user, 'administrator_provider_disabled', 'administrator_provider_configurations', $row->id, [], ['category' => $category]);
+        });
 
         return $this->index($user, $category);
     }

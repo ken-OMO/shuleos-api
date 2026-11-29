@@ -5,11 +5,14 @@ namespace Tests\Feature;
 use App\Console\Commands\BootstrapPlatformOwner;
 use App\Services\Platform\PlatformOwnerBootstrapService;
 use App\Services\Platform\PlatformOwnerPasswordRecovery;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
+use Tests\Support\SchoolBusinessTestDatabase;
 use Tests\TestCase;
 
 class PlatformOwnerBootstrapTest extends TestCase
@@ -17,6 +20,13 @@ class PlatformOwnerBootstrapTest extends TestCase
     use DatabaseTransactions;
 
     private string $platformRoleId;
+
+    protected function setUpTraits()
+    {
+        SchoolBusinessTestDatabase::assertIsolated();
+
+        return parent::setUpTraits();
+    }
 
     protected function setUp(): void
     {
@@ -166,6 +176,45 @@ class PlatformOwnerBootstrapTest extends TestCase
             'record_id' => $owner->id,
             'action' => 'platform_owner_password_recovered',
         ]);
+    }
+
+    public function test_auth010_owner_bootstrap_rolls_back_on_mandatory_audit_failure(): void
+    {
+        $disk = Storage::fake('local');
+        DB::statement("ALTER TABLE public.audit_logs ADD CONSTRAINT auth010_reject_bootstrap CHECK (action <> 'platform_owner_bootstrapped') NOT VALID");
+
+        try {
+            app(PlatformOwnerBootstrapService::class)->bootstrap([
+                'email' => 'auth010-bootstrap@example.test', 'username' => 'auth010-bootstrap',
+                'first_name' => 'Platform', 'last_name' => 'Owner',
+            ], 'Bootstrap#Password9');
+            $this->fail('Owner bootstrap succeeded without its mandatory audit.');
+        } catch (QueryException $exception) {
+            $this->assertSame('23514', $exception->getCode());
+        }
+        $this->assertDatabaseMissing('users', ['email' => 'auth010-bootstrap@example.test']);
+        $this->assertSame([], $disk->files('authentication-audit-pending'));
+    }
+
+    public function test_auth010_password_recovery_rolls_back_on_mandatory_audit_failure(): void
+    {
+        $disk = Storage::fake('local');
+        $owner = app(PlatformOwnerBootstrapService::class)->bootstrap([
+            'email' => 'auth010-recovery@example.test', 'username' => 'auth010-recovery',
+            'first_name' => 'Platform', 'last_name' => 'Owner',
+        ], 'Bootstrap#Password9');
+        DB::statement("ALTER TABLE public.audit_logs ADD CONSTRAINT auth010_reject_password_recovery CHECK (action <> 'platform_owner_password_recovered') NOT VALID");
+
+        try {
+            app(PlatformOwnerPasswordRecovery::class)->recover($owner->email, 'Recovery#Password9');
+            $this->fail('Password recovery succeeded without its mandatory audit.');
+        } catch (QueryException $exception) {
+            $this->assertSame('23514', $exception->getCode());
+        }
+        $this->assertSame($owner->password_hash, $owner->fresh()->password_hash);
+        $this->assertSame($owner->auth_generation, $owner->fresh()->auth_generation);
+        $this->assertDatabaseMissing('audit_logs', ['action' => 'platform_owner_password_recovered', 'user_id' => $owner->id]);
+        $this->assertSame([], $disk->files('authentication-audit-pending'));
     }
 
     public function test_service_refuses_second_platform_owner(): void

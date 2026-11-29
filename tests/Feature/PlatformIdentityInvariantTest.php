@@ -10,11 +10,12 @@ use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
-use PHPOpenSourceSaver\JWTAuth\Facades\JWTAuth;
+use Tests\Support\Auth\AuthenticatesPlatformSessions;
 use Tests\TestCase;
 
 class PlatformIdentityInvariantTest extends TestCase
 {
+    use AuthenticatesPlatformSessions;
     use DatabaseTransactions;
 
     private string $schoolId;
@@ -94,7 +95,7 @@ class PlatformIdentityInvariantTest extends TestCase
             'platform-me'
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $user
         );
 

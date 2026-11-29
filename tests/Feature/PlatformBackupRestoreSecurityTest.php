@@ -9,10 +9,12 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use PHPOpenSourceSaver\JWTAuth\Facades\JWTAuth;
 use RuntimeException;
+use Tests\Support\Auth\AuthenticatesPlatformSessions;
 use Tests\TestCase;
 
 class PlatformBackupRestoreSecurityTest extends TestCase
 {
+    use AuthenticatesPlatformSessions;
     use DatabaseTransactions;
 
     private string $platformRoleId;
@@ -202,7 +204,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
             'verified'
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -230,7 +232,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
             'completed'
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -256,7 +258,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
             'verified'
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -290,7 +292,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
             now()
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $user
         );
 
@@ -348,7 +350,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
             now()->subHours(2)
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $user
         );
 
@@ -410,7 +412,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
             $user
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $user
         );
 
@@ -452,7 +454,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
             now()
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $user
         );
 
@@ -517,7 +519,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
             'completed'
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -553,7 +555,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
 
         $user = $this->platformOwner();
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $user
         );
 
@@ -778,7 +780,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
             true
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -812,7 +814,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
             'verified'
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -845,7 +847,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
             true
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -885,6 +887,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
                 Str::random(10)
             ).'@example.test',
             'active' => true,
+            'first_login' => false,
             'is_deleted' => false,
         ]);
 
@@ -917,6 +920,7 @@ class PlatformBackupRestoreSecurityTest extends TestCase
                 Str::random(10)
             ).'@example.test',
             'active' => true,
+            'first_login' => false,
             'is_deleted' => false,
         ]);
     }

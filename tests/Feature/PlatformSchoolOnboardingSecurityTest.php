@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Services\Administrator\AdministratorAuditService;
 use App\Services\Auth\SchoolAdminActivationService;
 use App\Services\Platform\SchoolAdminInvitationDelivery;
+use App\Services\Platform\SchoolAdminInvitationRecovery;
 use App\Services\School\SchoolSettingsProvisioningService;
 use App\Services\TeacherDuty\TeacherDutyOccurrenceCategoryProvisioningService;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
@@ -19,6 +20,7 @@ use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use PHPOpenSourceSaver\JWTAuth\Facades\JWTAuth;
 use RuntimeException;
+use Tests\Support\Auth\AuthenticatesPlatformSessions;
 use Tests\Support\Database\GradeBuilder;
 use Tests\Support\Database\LearnerBuilder;
 use Tests\Support\Database\MainSubscriptionBuilder;
@@ -27,6 +29,7 @@ use Tests\TestCase;
 
 class PlatformSchoolOnboardingSecurityTest extends TestCase
 {
+    use AuthenticatesPlatformSessions;
     use DatabaseTransactions;
 
     private string $platformRoleId;
@@ -59,7 +62,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
         $owner = $this->platformOwner();
         $adminEmail = 'contact-admin-'.Str::lower(Str::random(12)).'@example.test';
 
-        $response = $this->withToken(JWTAuth::fromUser($owner))->postJson(
+        $response = $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson(
             '/api/admin/platform/schools',
             [
                 'operating_mode' => 'day_and_boarding',
@@ -96,7 +99,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
         $owner = $this->platformOwner();
         $name = 'Invalid contacts '.Str::random(12);
 
-        $this->withToken(JWTAuth::fromUser($owner))->postJson(
+        $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson(
             '/api/admin/platform/schools',
             [
                 'operating_mode' => 'day_and_boarding',
@@ -124,9 +127,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
     {
         $user = $this->platformOwner();
 
-        $token = JWTAuth::fromUser(
-            $user
-        );
+        $token = $this->issueTrackedPlatformFixtureToken($user);
 
         $adminEmail = 'initial-admin-'
             .Str::lower(
@@ -340,9 +341,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
     {
         $user = $this->platformOwner();
 
-        $token = JWTAuth::fromUser(
-            $user
-        );
+        $token = $this->issueTrackedPlatformFixtureToken($user);
 
         $otherSchoolId = $this->school();
 
@@ -395,9 +394,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
     {
         $user = $this->platformOwner();
 
-        $token = JWTAuth::fromUser(
-            $user
-        );
+        $token = $this->issueTrackedPlatformFixtureToken($user);
 
         $adminEmail = 'credential-security-'
             .Str::lower(
@@ -490,9 +487,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
     {
         $user = $this->platformOwner();
 
-        $token = JWTAuth::fromUser(
-            $user
-        );
+        $token = $this->issueTrackedPlatformFixtureToken($user);
 
         $schoolName = 'Settings Provisioning Rollback School';
 
@@ -558,9 +553,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
     {
         $user = $this->platformOwner();
 
-        $token = JWTAuth::fromUser(
-            $user
-        );
+        $token = $this->issueTrackedPlatformFixtureToken($user);
 
         $schoolName = 'Provisioning Rollback School';
 
@@ -630,9 +623,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
     {
         $user = $this->platformOwner();
 
-        $token = JWTAuth::fromUser(
-            $user
-        );
+        $token = $this->issueTrackedPlatformFixtureToken($user);
 
         $adminEmail = 'rollback-admin-'
             .Str::lower(
@@ -761,9 +752,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
                 ->exists()
         );
 
-        $token = JWTAuth::fromUser(
-            $user
-        );
+        $token = $this->issueTrackedPlatformFixtureToken($user);
 
         $this
             ->withToken($token)
@@ -871,7 +860,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
     public function test_operating_mode_onboarding_requires_an_explicit_valid_choice(): void
     {
         $owner = $this->platformOwner();
-        $this->withToken(JWTAuth::fromUser($owner));
+        $this->withToken($this->issueTrackedPlatformFixtureToken($owner));
         $schoolsBefore = DB::table('schools')->count();
         $usersBefore = DB::table('users')->count();
 
@@ -897,7 +886,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
     public function test_operating_mode_onboarding_persists_each_supported_choice(): void
     {
         $owner = $this->platformOwner();
-        $this->withToken(JWTAuth::fromUser($owner));
+        $this->withToken($this->issueTrackedPlatformFixtureToken($owner));
 
         foreach (['day', 'boarding', 'day_and_boarding'] as $mode) {
             $payload = $this->validPayload();
@@ -1048,7 +1037,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
         DB::beginTransaction();
 
         try {
-            $this->withToken(JWTAuth::fromUser($owner))->postJson(
+            $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson(
                 '/api/admin/platform/schools',
                 $this->validPayload(),
             )->assertCreated()->assertJsonPath('data.invitation.status', 'pending');
@@ -1070,7 +1059,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
         DB::beginTransaction();
 
         try {
-            $this->withToken(JWTAuth::fromUser($owner))->postJson(
+            $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson(
                 '/api/admin/platform/schools',
                 $this->validPayload(),
             )->assertCreated()->assertJsonPath('data.invitation.status', 'pending');
@@ -1089,7 +1078,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
     {
         Mail::fake();
         $owner = $this->platformOwner();
-        $created = $this->withToken(JWTAuth::fromUser($owner))->postJson(
+        $created = $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson(
             '/api/admin/platform/schools', $this->validPayload(),
         )->assertCreated()->json('data');
         $schoolId = $created['school']['id'];
@@ -1099,13 +1088,13 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
         $authGeneration = $admin->auth_generation;
         $oldPassword = $created['initial_admin']['temporary_password'];
         $challenge = app(SchoolAdminActivationService::class)->begin(
-            $admin, Request::create('/api/auth/login', 'POST'),
+            $admin, Request::create('/api/auth/login', 'POST', ['password' => $oldPassword]),
         );
         $schools = DB::table('schools')->count();
         $users = DB::table('users')->count();
         $this->travel(25)->hours();
 
-        $response = $this->withToken(JWTAuth::fromUser($owner))->postJson(
+        $response = $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson(
             "/api/admin/platform/schools/{$schoolId}/administrators/{$userId}/invitation",
         )->assertOk();
         $response->assertJsonPath('data.school_id', $schoolId)
@@ -1125,18 +1114,46 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
         });
     }
 
+    public function test_auth008_reissue_consumes_the_pending_school_challenge(): void
+    {
+        Mail::fake();
+        $owner = $this->platformOwner();
+        $schoolId = $this->school();
+        $admin = $this->schoolAdmin($schoolId);
+        $admin->forceFill([
+            'first_login' => true,
+            'temporary_password' => true,
+            'temporary_password_expires_at' => now()->addHour(),
+            'force_password_reset_at' => now(),
+            'created_at' => now()->subMinutes(2),
+        ])->saveOrFail();
+        $admin->refresh();
+        $challenge = app(SchoolAdminActivationService::class)->begin(
+            $admin,
+            Request::create('/api/auth/login', 'POST', ['password' => 'Correct#Password99']),
+        );
+
+        $result = app(SchoolAdminInvitationRecovery::class)->resend($owner, $schoolId, $admin->id);
+
+        $this->assertSame($admin->id, $result['user_id']);
+        $this->assertSame($admin->auth_generation + 1, $admin->fresh()->auth_generation);
+        $this->assertNotSame($admin->password_hash, $admin->fresh()->password_hash);
+        $this->assertNotNull(DB::table('authentication_challenges')
+            ->where('id', $challenge['challenge_id'])->value('consumed_at'));
+    }
+
     public function test_reinvitation_rejects_activated_accounts_without_resetting_passwords(): void
     {
         Mail::fake();
         $owner = $this->platformOwner();
-        $created = $this->withToken(JWTAuth::fromUser($owner))->postJson(
+        $created = $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson(
             '/api/admin/platform/schools', $this->validPayload(),
         )->assertCreated()->json('data');
         $admin = User::findOrFail($created['initial_admin']['id']);
         $admin->forceFill(['activated_at' => now(), 'first_login' => false, 'temporary_password' => false])->save();
         $hash = $admin->password_hash;
         $this->travel(61)->seconds();
-        $this->withToken(JWTAuth::fromUser($owner))->postJson(
+        $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson(
             "/api/admin/platform/schools/{$admin->school_id}/administrators/{$admin->id}/invitation",
         )->assertStatus(409);
         $this->assertSame($hash, $admin->fresh()->password_hash);
@@ -1146,17 +1163,17 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
     {
         Mail::fake();
         $owner = $this->platformOwner();
-        $created = $this->withToken(JWTAuth::fromUser($owner))->postJson(
+        $created = $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson(
             '/api/admin/platform/schools', $this->validPayload(),
         )->assertCreated()->json('data');
         $admin = User::findOrFail($created['initial_admin']['id']);
         $hash = $admin->password_hash;
-        $this->withToken(JWTAuth::fromUser($owner))->postJson(
+        $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson(
             "/api/admin/platform/schools/{$admin->school_id}/administrators/{$admin->id}/invitation",
         )->assertStatus(429);
         $other = $this->school();
         $this->travel(61)->seconds();
-        $this->withToken(JWTAuth::fromUser($owner))->postJson(
+        $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson(
             "/api/admin/platform/schools/{$other}/administrators/{$admin->id}/invitation",
         )->assertNotFound();
         $this->assertSame($hash, $admin->fresh()->password_hash);
@@ -1175,7 +1192,7 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
     {
         Mail::fake();
         $owner = $this->platformOwner();
-        $created = $this->withToken(JWTAuth::fromUser($owner))->postJson(
+        $created = $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson(
             '/api/admin/platform/schools', $this->validPayload(),
         )->assertCreated()->json('data');
         $admin = User::findOrFail($created['initial_admin']['id']);
@@ -1186,12 +1203,12 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
         $mock = \Mockery::mock(SchoolAdminInvitationDelivery::class);
         $mock->shouldReceive('send')->once()->andReturn('failed');
         $this->app->instance(SchoolAdminInvitationDelivery::class, $mock);
-        $this->withToken(JWTAuth::fromUser($owner))->postJson($path)
+        $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson($path)
             ->assertOk()->assertJsonPath('data.invitation.status', 'failed');
         $failedHash = $admin->fresh()->password_hash;
         $this->app->forgetInstance(SchoolAdminInvitationDelivery::class);
         $this->travel(61)->seconds();
-        $this->withToken(JWTAuth::fromUser($owner))->postJson($path)
+        $this->withToken($this->issueTrackedPlatformFixtureToken($owner))->postJson($path)
             ->assertOk()->assertJsonPath('data.invitation.status', 'accepted');
         $this->assertNotSame($failedHash, $admin->fresh()->password_hash);
         $this->assertSame($schools, DB::table('schools')->count());

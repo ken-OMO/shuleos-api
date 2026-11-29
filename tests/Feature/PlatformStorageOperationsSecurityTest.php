@@ -9,10 +9,12 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use PHPOpenSourceSaver\JWTAuth\Facades\JWTAuth;
 use RuntimeException;
+use Tests\Support\Auth\AuthenticatesPlatformSessions;
 use Tests\TestCase;
 
 class PlatformStorageOperationsSecurityTest extends TestCase
 {
+    use AuthenticatesPlatformSessions;
     use DatabaseTransactions;
 
     private string $platformRoleId;
@@ -154,7 +156,7 @@ class PlatformStorageOperationsSecurityTest extends TestCase
             'clean'
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -198,7 +200,7 @@ class PlatformStorageOperationsSecurityTest extends TestCase
             'infected'
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -230,7 +232,7 @@ class PlatformStorageOperationsSecurityTest extends TestCase
             'clean'
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -254,7 +256,7 @@ class PlatformStorageOperationsSecurityTest extends TestCase
             'infected'
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -295,7 +297,7 @@ class PlatformStorageOperationsSecurityTest extends TestCase
             'clean'
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -336,7 +338,7 @@ class PlatformStorageOperationsSecurityTest extends TestCase
             'clean'
         );
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -355,7 +357,7 @@ class PlatformStorageOperationsSecurityTest extends TestCase
 
     public function test_nonexistent_storage_record_is_not_mutated(): void
     {
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -381,7 +383,7 @@ class PlatformStorageOperationsSecurityTest extends TestCase
 
         $user = $this->platformOwner();
 
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $user
         );
 
@@ -421,6 +423,7 @@ class PlatformStorageOperationsSecurityTest extends TestCase
                 Str::random(10)
             ).'@example.test',
             'active' => true,
+            'first_login' => false,
             'is_deleted' => false,
         ]);
     }
@@ -441,6 +444,7 @@ class PlatformStorageOperationsSecurityTest extends TestCase
                 Str::random(10)
             ).'@example.test',
             'active' => true,
+            'first_login' => false,
             'is_deleted' => false,
         ]);
     }

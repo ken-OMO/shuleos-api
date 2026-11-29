@@ -15,13 +15,24 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use PHPUnit\Framework\Attributes\TestWith;
+use Tests\Support\AssertsAdministratorAuditAtomicity;
+use Tests\Support\SchoolBusinessTestDatabase;
 use Tests\TestCase;
 
 class AdministratorPortalPhaseTwoTest extends TestCase
 {
+    use AssertsAdministratorAuditAtomicity;
     use DatabaseTransactions;
 
     private array $ids = [];
+
+    protected function setUpTraits()
+    {
+        SchoolBusinessTestDatabase::assertIsolated();
+
+        return parent::setUpTraits();
+    }
 
     protected function setUp(): void
     {
@@ -122,6 +133,72 @@ class AdministratorPortalPhaseTwoTest extends TestCase
     {
         $this->expectException(ValidationException::class);
         app(AdministratorIntegrationService::class)->createApiKey($this->model('admin'), ['scope_type' => 'school', 'name' => 'Overlong key', 'scopes' => ['school.read'], 'expires_at' => now()->addYears(3)]);
+    }
+
+    #[TestWith(['key-create'])]
+    #[TestWith(['key-rotate'])]
+    #[TestWith(['key-revoke'])]
+    #[TestWith(['webhook-create'])]
+    #[TestWith(['webhook-update'])]
+    #[TestWith(['webhook-rotate'])]
+    #[TestWith(['webhook-disable'])]
+    #[TestWith(['provider-save'])]
+    #[TestWith(['provider-rotate'])]
+    #[TestWith(['provider-disable'])]
+    public function test_auth011_administrator_credential_mutations_are_atomic(string $operation): void
+    {
+        if (str_starts_with($operation, 'provider-')) {
+            $actor = $this->model('platform');
+            $providers = app(AdministratorProviderConfigurationService::class);
+            $category = 'email';
+            $config = ['provider' => 'resend', 'secrets' => ['api_key' => 'synthetic-credential']];
+            if ($operation !== 'provider-save') {
+                $providers->save($actor, $category, $config);
+            }
+            [$action, $mutate] = match ($operation) {
+                'provider-save' => ['updated', fn () => $providers->save($actor, $category, $config)],
+                'provider-rotate' => ['rotated', fn () => $providers->save($actor, $category, $config, true)],
+                'provider-disable' => ['disabled', fn () => $providers->disable($actor, $category)],
+            };
+            $this->assertAdministratorAuditAtomicity(
+                'administrator_provider_configurations', 'administrator_provider_'.$action, $actor->id, $mutate,
+                fn () => [
+                    DB::table('administrator_provider_configurations')->where('category', $category)->orderBy('id')->get()->toJson(),
+                    DB::table('administrator_provider_configuration_history')->where('actor_user_id', $actor->id)->orderBy('id')->get()->toJson(),
+                ],
+            );
+
+            return;
+        }
+
+        $actor = $this->model('admin');
+        $integrations = app(AdministratorIntegrationService::class);
+        $name = 'Auth011 '.Str::random(12);
+        if (str_starts_with($operation, 'key-')) {
+            $data = ['scope_type' => 'school', 'name' => $name, 'scopes' => ['school.read'], 'expires_at' => now()->addMonth()];
+            $id = $operation === 'key-create' ? null : $integrations->createApiKey($actor, $data)['id'];
+            [$action, $mutate] = match ($operation) {
+                'key-create' => ['created', fn () => $integrations->createApiKey($actor, $data)],
+                'key-rotate' => ['rotated', fn () => $integrations->apiKeyAction($actor, $id, 'rotate')],
+                'key-revoke' => ['revoked', fn () => $integrations->apiKeyAction($actor, $id, 'revoke')],
+            };
+            $table = 'administrator_api_keys';
+            $action = 'administrator_api_key_'.$action;
+        } else {
+            $data = ['scope_type' => 'school', 'name' => $name, 'endpoint' => 'https://example.test/callback', 'events' => ['learner.updated']];
+            $id = $operation === 'webhook-create' ? null : $integrations->saveWebhook($actor, $data)['id'];
+            [$action, $mutate] = match ($operation) {
+                'webhook-create' => ['created', fn () => $integrations->saveWebhook($actor, $data)],
+                'webhook-update' => ['updated', fn () => $integrations->saveWebhook($actor, [...$data, 'enabled' => false], $id)],
+                'webhook-rotate' => ['secret_rotated', fn () => $integrations->webhookAction($actor, $id, 'rotate')],
+                'webhook-disable' => ['disabled', fn () => $integrations->webhookAction($actor, $id, 'disable')],
+            };
+            $table = 'administrator_webhooks';
+            $action = 'administrator_webhook_'.$action;
+        }
+
+        $this->assertAdministratorAuditAtomicity($table, $action, $actor->id, $mutate,
+            fn () => DB::table($table)->where('school_id', $actor->school_id)->where('name', $name)->orderBy('id')->get()->toJson());
     }
 
     public function test_private_webhook_target_is_rejected_without_network_access(): void

@@ -303,6 +303,16 @@ class SchoolUserInvitationIsolationTest extends TestCase
     public function test_new_user_cannot_call_invitation_endpoints_without_administrator_authority(): void
     {
         $user = User::findOrFail($this->invite()['id']);
+        $this->withToken(JWTAuth::fromUser($user))
+            ->postJson('/api/admin/school/user-invitations', $this->payload())->assertUnauthorized();
+
+        $user->forceFill([
+            'first_login' => false,
+            'temporary_password' => false,
+            'temporary_password_expires_at' => null,
+            'force_password_reset_at' => null,
+        ])->saveOrFail();
+
         $this->withHeader('Authorization', 'Bearer '.JWTAuth::fromUser($user))
             ->postJson('/api/admin/school/user-invitations', $this->payload())->assertForbidden();
         Mail::assertSentCount(1);

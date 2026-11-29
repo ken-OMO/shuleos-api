@@ -8,6 +8,7 @@ use App\Models\Role;
 use App\Models\School;
 use App\Models\User;
 use App\Services\Administrator\AdministratorAuditService;
+use App\Services\Auth\AuthenticationCredentialBindingService;
 use App\Services\Auth\SchoolAdminActivationService;
 use App\Services\Platform\SchoolRegistrationRequestService;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -17,12 +18,15 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
-use PHPOpenSourceSaver\JWTAuth\Facades\JWTAuth;
+use Tests\Support\Auth\AuthenticatesPlatformSessions;
 use Tests\TestCase;
 
 class PublicSchoolRegistrationTest extends TestCase
 {
+    use AuthenticatesPlatformSessions;
     use DatabaseTransactions;
+
+    private const OWNER_PASSWORD = 'SyntheticPassword123!';
 
     protected function setUp(): void
     {
@@ -43,9 +47,17 @@ class PublicSchoolRegistrationTest extends TestCase
 
         return User::create(['id' => (string) Str::uuid(), 'school_id' => null, 'role_id' => $role->id,
             'username' => 'registration-owner-'.Str::random(12), 'email' => Str::random(12).'@example.test',
-            'first_name' => 'Platform', 'last_name' => 'Owner', 'password_hash' => Hash::make('SyntheticPassword123!'),
+            'first_name' => 'Platform', 'last_name' => 'Owner', 'password_hash' => Hash::make(self::OWNER_PASSWORD),
             'active' => true, 'is_deleted' => false, 'first_login' => false, 'temporary_password' => false,
             'activated_at' => now(), 'email_verified_at' => now(), 'auth_generation' => 1]);
+    }
+
+    private function ownerToken(): string
+    {
+        $token = $this->issuePlatformBusinessToken($this->owner(), self::OWNER_PASSWORD);
+        Mail::fake();
+
+        return $token;
     }
 
     public function test_public_submission_saves_only_a_pending_request_and_never_creates_accounts_or_mail(): void
@@ -102,7 +114,7 @@ class PublicSchoolRegistrationTest extends TestCase
         $payload = $this->payload();
         $this->postJson('/api/school-registration-requests', $payload)->assertStatus(202);
         $id = DB::table('school_registration_requests')->where('admin_email', strtolower($payload['admin']['email']))->value('id');
-        $token = JWTAuth::fromUser($this->owner());
+        $token = $this->ownerToken();
         $this->withHeader('Authorization', 'Bearer '.$token)->getJson('/api/admin/platform/school-registration-requests')->assertOk();
         $response = $this->postJson('/api/admin/platform/school-registration-requests/'.$id.'/approve')->assertOk();
         $schoolId = $response->json('data.school_id');
@@ -134,7 +146,7 @@ class PublicSchoolRegistrationTest extends TestCase
     {
         $catalog = '/api/admin/platform/subscription-catalog';
         $this->postJson($catalog.'/packages', [])->assertUnauthorized();
-        $token = JWTAuth::fromUser($this->owner());
+        $token = $this->ownerToken();
         $name = 'REG-CATALOG-'.Str::random(12);
         $package = [
             'package_name' => $name, 'description' => 'School essentials',
@@ -184,6 +196,7 @@ class PublicSchoolRegistrationTest extends TestCase
         $token = Str::random(64);
         $challenge = AuthenticationChallenge::create([
             'id' => (string) Str::uuid(), 'user_id' => $admin->id, 'school_id' => $school,
+            ...app(AuthenticationCredentialBindingService::class)->attributesFor($admin->fresh()),
             'otp_hash' => Hash::make(Str::random(64)), 'purpose' => 'activation',
             'failed_attempts' => 0, 'resend_count' => 0, 'last_sent_at' => now(),
             'expires_at' => now()->addMinutes(10),
@@ -213,7 +226,7 @@ class PublicSchoolRegistrationTest extends TestCase
         $payload = $this->payload();
         $this->postJson('/api/school-registration-requests', $payload)->assertStatus(202);
         $id = DB::table('school_registration_requests')->where('admin_email', strtolower($payload['admin']['email']))->value('id');
-        $this->withHeader('Authorization', 'Bearer '.JWTAuth::fromUser($this->owner()))
+        $this->withHeader('Authorization', 'Bearer '.$this->ownerToken())
             ->postJson('/api/admin/platform/school-registration-requests/'.$id.'/reject', ['reason' => 'Please verify school details.'])->assertOk()->assertJsonPath('data.status', 'rejected');
         $this->postJson('/api/admin/platform/school-registration-requests/'.$id.'/approve')->assertConflict();
         $this->assertDatabaseHas('school_registration_requests', ['id' => $id, 'status' => 'rejected', 'school_id' => null]);

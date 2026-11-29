@@ -18,6 +18,8 @@ class AuthenticationChallenge extends Model
         'id',
         'user_id',
         'school_id',
+        'auth_generation',
+        'credential_fingerprint',
         'otp_hash',
         'purpose',
         'failed_attempts',
@@ -31,6 +33,8 @@ class AuthenticationChallenge extends Model
     ];
 
     protected $hidden = [
+        'auth_generation',
+        'credential_fingerprint',
         'otp_hash',
         'challenge_nonce_hash',
         'ip_hash',
@@ -38,6 +42,7 @@ class AuthenticationChallenge extends Model
     ];
 
     protected $casts = [
+        'auth_generation' => 'integer',
         'failed_attempts' => 'integer',
         'resend_count' => 'integer',
         'last_sent_at' => 'datetime',

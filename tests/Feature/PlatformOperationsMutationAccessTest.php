@@ -193,6 +193,7 @@ class PlatformOperationsMutationAccessTest extends TestCase
                 Str::random(10)
             ).'@example.test',
             'active' => true,
+            'first_login' => false,
             'is_deleted' => false,
         ]);
     }

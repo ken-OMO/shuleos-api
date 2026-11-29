@@ -52,7 +52,10 @@ foreach ($tables as $table) {
             default => throw new RuntimeException('Unsupported analysis type: '.$type),
         };
 
-        $nullable = ! str_contains($definition, 'NOT NULL');
+        // The schema dump predates the platform-identity migration that
+        // drops NOT NULL on users.school_id.
+        $nullable = ! str_contains($definition, 'NOT NULL')
+            || ($table[1] === 'users' && $column[1] === 'school_id');
         $columns[] = '    `'.$column[1].'` '.$mapped.($nullable ? ' NULL' : ' NOT NULL');
         $expected[$table[1]][] = $column[1];
     }

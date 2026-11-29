@@ -4,6 +4,7 @@ namespace App\Services\Auth;
 
 use App\Mail\SchoolAdminActivationOtpMail;
 use App\Models\AuthenticationChallenge;
+use App\Models\School;
 use App\Models\User;
 use App\Services\School\RegistrationTrial;
 use Illuminate\Http\Request;
@@ -14,6 +15,7 @@ use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rules\Password;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\ServiceUnavailableHttpException;
 
 class SchoolAdminActivationService
 {
@@ -21,32 +23,60 @@ class SchoolAdminActivationService
 
     private const OTP_MAX_ATTEMPTS = 5;
 
+    public function __construct(
+        private readonly AuthenticationCredentialBindingService $credentialBinding,
+    ) {}
+
     public function begin(User $user, Request $request): array
     {
-        if ($user->requires_school_code) {
-            return app(RegistrationTrial::class)->runActivation($user->school_id, $user->id, function () use ($user, $request) {
-                // Login checked credentials before obtaining the school lock. A resend may
-                // have rotated them while login waited; never create a challenge from that snapshot.
-                $current = User::query()->whereKey($user->id)->where('school_id', $user->school_id)
-                    ->where('requires_school_code', true)->lockForUpdate()->first();
-                $password = $request->input('password');
-                if (! $current || ! $current->active || $current->is_deleted || $current->suspended_at
-                    || $current->account_locked_until?->isFuture() || $current->temporaryPasswordExpired()
-                    || ! $current->requiresPasswordReset()
-                    || (int) $current->invitation_generation !== (int) $user->invitation_generation
-                    || (int) $current->auth_generation !== (int) $user->auth_generation
-                    || ! is_string($password) || ! Hash::check($password, $current->password_hash)) {
-                    throw new \RuntimeException('Activation failed.');
-                }
-
-                return $this->beginInternal($current, $request);
-            });
+        if (! $user->school_id) {
+            throw new \RuntimeException('Activation failed.');
         }
 
-        return $this->beginInternal($user, $request);
+        $operation = function () use ($user, $request): array {
+            $current = User::query()
+                ->whereKey($user->id)
+                ->where('school_id', $user->school_id)
+                ->lockForUpdate()
+                ->first();
+
+            $password = $request->input('password');
+
+            if (
+                ! $current
+                || ! $current->active
+                || $current->is_deleted
+                || $current->suspended_at
+                || $current->account_locked_until?->isFuture()
+                || $current->temporaryPasswordExpired()
+                || ! $current->requiresPasswordReset()
+                || ! $this->credentialBinding->matchesSnapshot($current, $user)
+                || ! is_string($password)
+                || ! Hash::check($password, $current->password_hash)
+            ) {
+                throw new \RuntimeException('Activation failed.');
+            }
+
+            return $this->createChallenge($current, $request);
+        };
+
+        $delivery = $user->requires_school_code
+            ? app(RegistrationTrial::class)->runActivation(
+                $user->school_id,
+                $user->id,
+                $operation
+            )
+            : DB::transaction($operation, 3);
+
+        return $this->deliverChallenge(
+            $delivery['user'],
+            $delivery['challenge'],
+            $delivery['challengeToken'],
+            $delivery['otp']
+        );
     }
 
-    private function beginInternal(
+    private function createChallenge(
         User $user,
         Request $request
     ): array {
@@ -91,11 +121,8 @@ class SchoolAdminActivationService
 
             'school_id' => $user->school_id,
 
-            /*
-             * OTP verification is introduced in the next sub-phase.
-             * Keep a non-secret unusable placeholder hash for now so the
-             * challenge record matches the existing schema contract.
-             */
+            ...$this->credentialBinding->attributesFor($user),
+
             'otp_hash' => Hash::make(
                 $otp
             ),
@@ -127,6 +154,15 @@ class SchoolAdminActivationService
             ),
         ]);
 
+        return compact('user', 'challenge', 'challengeToken', 'otp');
+    }
+
+    private function deliverChallenge(
+        User $user,
+        AuthenticationChallenge $challenge,
+        string $challengeToken,
+        string $otp
+    ): array {
         try {
             Mail::to(
                 $user->email
@@ -142,15 +178,90 @@ class SchoolAdminActivationService
             /*
              * Fail closed: an undelivered challenge must not remain usable.
              */
-            $challenge->forceFill([
-                'consumed_at' => now(),
-                'updated_at' => now(),
-            ])->save();
+            AuthenticationChallenge::query()
+                ->whereKey($challenge->id)
+                ->where('user_id', $user->id)
+                ->where('school_id', $user->school_id)
+                ->whereNull('consumed_at')
+                ->update([
+                    'consumed_at' => now(),
+                    'updated_at' => now(),
+                ]);
 
-            throw new \RuntimeException(
-                'Activation failed.',
-                previous: $exception
+            throw new ServiceUnavailableHttpException(
+                null,
+                'Account activation is temporarily unavailable.',
+                $exception
             );
+        }
+
+        $deliveryAccepted = DB::transaction(
+            function () use ($user, $challenge): bool {
+                $school = School::query()->whereKey($user->school_id)->lockForUpdate()->first();
+                $current = User::query()
+                    ->whereKey($user->id)
+                    ->where('school_id', $user->school_id)
+                    ->lockForUpdate()
+                    ->first();
+
+                $currentChallenge = AuthenticationChallenge::query()
+                    ->whereKey($challenge->id)
+                    ->where('user_id', $user->id)
+                    ->where('school_id', $user->school_id)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (! $currentChallenge || $currentChallenge->isConsumed()) {
+                    return false;
+                }
+
+                $eligible = $current
+                    && $current->active
+                    && ! $current->is_deleted
+                    && ! $current->suspended_at
+                    && ! $current->account_locked_until?->isFuture()
+                    && ! $current->temporaryPasswordExpired()
+                    && $current->requiresPasswordReset()
+                    && filled($current->email)
+                    && $this->credentialBinding->matchesSnapshot($current, $user)
+                    && $this->credentialBinding->matches($currentChallenge, $current)
+                    && $currentChallenge->purpose === 'first_login'
+                    && hash_equals(
+                        $challenge->challenge_nonce_hash,
+                        $currentChallenge->challenge_nonce_hash
+                    )
+                    && hash_equals(
+                        $challenge->otp_hash,
+                        $currentChallenge->otp_hash
+                    )
+                    && ! $currentChallenge->isExpired();
+
+                if ($eligible) {
+                    $eligible = $school
+                        && $school->active
+                        && ! $school->is_deleted
+                        && ! in_array(
+                            $school->lifecycle_state,
+                            ['suspended', 'locked', 'archived'],
+                            true
+                        );
+                }
+
+                if (! $eligible) {
+                    $currentChallenge->forceFill([
+                        'consumed_at' => now(),
+                    ])->save();
+
+                    return false;
+                }
+
+                return true;
+            },
+            3
+        );
+
+        if (! $deliveryAccepted) {
+            throw new \RuntimeException('Activation failed.');
         }
 
         return [
@@ -182,11 +293,9 @@ class SchoolAdminActivationService
                 $otp,
                 $request
             ) {
-                $this->lockInvitedSchool($challengeId);
-                $challenge = AuthenticationChallenge::query()
-                    ->whereKey($challengeId)
-                    ->lockForUpdate()
-                    ->first();
+                [$user, $challenge] = AuthenticationChallengeLocks::acquire(
+                    $challengeId, false, $this->lockInvitedSchool(...)
+                );
 
                 /*
                  * Challenge identity, tenancy, lifecycle and nonce must
@@ -237,16 +346,6 @@ class SchoolAdminActivationService
                     );
                 }
 
-                $user = User::query()
-                    ->whereKey(
-                        $challenge->user_id
-                    )
-                    ->where(
-                        'school_id',
-                        $challenge->school_id
-                    )
-                    ->first();
-
                 if (
                     ! $user
                     || ! $user->active
@@ -255,6 +354,8 @@ class SchoolAdminActivationService
                     || $user->suspended_at
                     || ($user->account_locked_until && $user->account_locked_until->isFuture())
                     || $user->temporaryPasswordExpired()
+                    || ($user->temporary_password && ! $user->temporary_password_expires_at)
+                    || ! $this->credentialBinding->matches($challenge, $user)
                 ) {
                     throw new \RuntimeException(
                         'Verification failed.'
@@ -362,11 +463,11 @@ class SchoolAdminActivationService
                 $newPassword,
                 $request
             ) {
-                $this->lockInvitedSchool($challengeId);
-                $challenge = AuthenticationChallenge::query()
-                    ->whereKey($challengeId)
-                    ->lockForUpdate()
-                    ->first();
+                [$user, $challenge] = AuthenticationChallengeLocks::acquire(
+                    $challengeId, false, function (AuthenticationChallenge $candidate): void {
+                        $this->lockInvitedSchool($candidate, lockForTrial: true);
+                    }
+                );
 
                 if (
                     ! $challenge
@@ -415,17 +516,6 @@ class SchoolAdminActivationService
                     );
                 }
 
-                $user = User::query()
-                    ->whereKey(
-                        $challenge->user_id
-                    )
-                    ->where(
-                        'school_id',
-                        $challenge->school_id
-                    )
-                    ->lockForUpdate()
-                    ->first();
-
                 if (
                     ! $user
                     || ! $user->active
@@ -434,6 +524,8 @@ class SchoolAdminActivationService
                     || $user->suspended_at
                     || ($user->account_locked_until && $user->account_locked_until->isFuture())
                     || $user->temporaryPasswordExpired()
+                    || ($user->temporary_password && ! $user->temporary_password_expires_at)
+                    || ! $this->credentialBinding->matches($challenge, $user)
                 ) {
                     throw new \RuntimeException(
                         'Activation failed.'
@@ -559,20 +651,27 @@ class SchoolAdminActivationService
         );
     }
 
-    private function lockInvitedSchool(string $challengeId): void
+    private function lockInvitedSchool(AuthenticationChallenge $candidate, bool $lockForTrial = false): void
     {
-        $invitation = DB::table('authentication_challenges as c')->join('users as u', 'u.id', '=', 'c.user_id')
-            ->where('c.id', $challengeId)->whereColumn('u.school_id', 'c.school_id')
+        $schoolId = $candidate->school_id;
+        $userId = $candidate->user_id;
+        if ($lockForTrial) {
+            // Activation can start a trial later in this transaction.
+            School::query()->whereKey($schoolId)->lockForUpdate()->first();
+        }
+
+        $invited = DB::table('users as u')
+            ->where('u.id', $userId)->where('u.school_id', $schoolId)
             ->where(function ($query) {
                 $query->where('u.requires_school_code', true)->orWhereExists(function ($registration) {
                     $registration->selectRaw('1')->from('school_registration_requests as r')
-                        ->whereColumn('r.school_id', 'c.school_id')
-                        ->whereColumn('r.initial_admin_user_id', 'c.user_id')
+                        ->whereColumn('r.school_id', 'u.school_id')
+                        ->whereColumn('r.initial_admin_user_id', 'u.id')
                         ->where('r.status', 'approved')->whereNotNull('r.requested_package_id');
                 });
-            })->first(['c.school_id', 'c.user_id']);
-        if ($invitation) {
-            app(RegistrationTrial::class)->runActivation($invitation->school_id, $invitation->user_id, fn () => null);
+            })->exists();
+        if ($invited) {
+            app(RegistrationTrial::class)->runActivation($schoolId, $userId, fn () => null);
         }
     }
 

@@ -9,10 +9,12 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use PHPOpenSourceSaver\JWTAuth\Facades\JWTAuth;
 use RuntimeException;
+use Tests\Support\Auth\AuthenticatesPlatformSessions;
 use Tests\TestCase;
 
 class PlatformDashboardAccessTest extends TestCase
 {
+    use AuthenticatesPlatformSessions;
     use DatabaseTransactions;
 
     private string $platformRoleId;
@@ -44,9 +46,7 @@ class PlatformDashboardAccessTest extends TestCase
     {
         $user = $this->platformOwner();
 
-        $token = JWTAuth::fromUser(
-            $user
-        );
+        $token = $this->issueTrackedPlatformFixtureToken($user);
 
         $this
             ->withToken($token)

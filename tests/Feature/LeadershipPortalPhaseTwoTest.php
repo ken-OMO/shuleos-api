@@ -643,6 +643,7 @@ class LeadershipPortalPhaseTwoTest extends TestCase
             'password_hash' => bcrypt('password'),
             'first_name' => Str::headline($userKey),
             'active' => true,
+            'first_login' => false,
             'is_deleted' => false,
         ]);
     }

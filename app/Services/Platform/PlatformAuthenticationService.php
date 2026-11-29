@@ -6,8 +6,13 @@ use App\Mail\PlatformLoginOtpMail;
 use App\Models\AuthenticationChallenge;
 use App\Models\AuthenticationSession;
 use App\Models\User;
+use App\Services\Auth\AccountLockoutService;
 use App\Services\Auth\AuthContextService;
 use App\Services\Auth\AuthenticationAuditService;
+use App\Services\Auth\AuthenticationChallengeLocks;
+use App\Services\Auth\AuthenticationCredentialBindingService;
+use App\Services\Auth\AuthenticationJwtClaims;
+use App\Services\Auth\PlatformSessionService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -40,7 +45,9 @@ class PlatformAuthenticationService
 
     public function __construct(
         private readonly AuthContextService $authContext,
+        private AccountLockoutService $accountLockout,
         private readonly AuthenticationAuditService $audit,
+        private readonly AuthenticationCredentialBindingService $credentialBinding,
     ) {}
 
     public function begin(
@@ -174,11 +181,49 @@ class PlatformAuthenticationService
                 $challengeToken,
                 $request
             ) {
-                $current = User::query()->whereKey($user->id)->lockForUpdate()->first();
-                if (! $current || (int) $current->auth_generation !== (int) $user->auth_generation
-                    || ! $this->canAttempt($current)) {
+                $current = User::query()
+                    ->whereKey($user->id)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (
+                    ! $current
+                    || ! $this->canAttempt($current)
+                    || ! $this->credentialBinding->matchesSnapshot($current, $user)
+                    || $current->school_id !== null
+                    || ! filled($current->email)
+                    || $current->email !== $user->email
+                    || $current->first_login !== $user->first_login
+                    || $current->temporary_password !== $user->temporary_password
+                    || (string) $current->temporary_password_expires_at
+                        !== (string) $user->temporary_password_expires_at
+                    || (string) $current->force_password_reset_at
+                        !== (string) $user->force_password_reset_at
+                ) {
                     throw new RuntimeException('Authentication failed.');
                 }
+
+                if (
+                    $current->temporary_password
+                    && (
+                        ! $current->temporary_password_expires_at
+                        || $current->temporary_password_expires_at->isPast()
+                    )
+                ) {
+                    throw new RuntimeException('Authentication failed.');
+                }
+
+                $this->authContext->assertAccessible($current);
+
+                /*
+                 * Reset only the failures preceding this verified password.
+                 * The account row remains locked until challenge creation
+                 * commits. Never reset these counters after mail delivery.
+                 */
+                $current->forceFill([
+                    'failed_login_attempts' => 0,
+                    'account_locked_until' => null,
+                ])->save();
 
                 /*
                  * Only one current login / activation attempt.
@@ -188,6 +233,7 @@ class PlatformAuthenticationService
                         'user_id',
                         $user->id
                     )
+                    ->whereNull('school_id')
                     ->whereIn(
                         'purpose',
                         [
@@ -205,9 +251,11 @@ class PlatformAuthenticationService
                     ]);
 
                 return AuthenticationChallenge::create([
+                    ...$this->credentialBinding->attributesFor($current),
+
                     'id' => (string) Str::uuid(),
 
-                    'user_id' => $user->id,
+                    'user_id' => $current->id,
 
                     /*
                      * Platform identities are always school-less.
@@ -222,9 +270,9 @@ class PlatformAuthenticationService
                     ),
 
                     'purpose' => (
-                        $user->first_login
-                        || $user->temporary_password
-                        || $user->force_password_reset_at
+                        $current->first_login
+                        || $current->temporary_password
+                        || $current->force_password_reset_at
                     )
                         ? 'first_login'
                         : 'login',
@@ -271,9 +319,15 @@ class PlatformAuthenticationService
             /*
              * Failed delivery must invalidate the challenge.
              */
-            $challenge->forceFill([
-                'consumed_at' => now(),
-            ])->save();
+            AuthenticationChallenge::query()
+                ->whereKey($challenge->id)
+                ->where('user_id', $user->id)
+                ->whereNull('school_id')
+                ->whereNull('consumed_at')
+                ->update([
+                    'consumed_at' => now(),
+                    'updated_at' => now(),
+                ]);
 
             $this->audit->record(
                 $request,
@@ -287,12 +341,94 @@ class PlatformAuthenticationService
         }
 
         /*
-         * Password was valid, but authentication is NOT complete.
+         * Mail delivery occurred outside the account transaction.
+         * Revalidate the account and challenge without overwriting any
+         * failed attempts recorded since the verified password.
          */
-        $user->forceFill([
-            'failed_login_attempts' => 0,
-            'account_locked_until' => null,
-        ])->save();
+        $deliveryAccepted = DB::transaction(
+            function () use ($user, $challenge): bool {
+                $current = User::query()
+                    ->whereKey($user->id)
+                    ->lockForUpdate()
+                    ->first();
+
+                $currentChallenge = AuthenticationChallenge::query()
+                    ->whereKey($challenge->id)
+                    ->where('user_id', $user->id)
+                    ->whereNull('school_id')
+                    ->lockForUpdate()
+                    ->first();
+
+                if (
+                    ! $currentChallenge
+                    || $currentChallenge->isConsumed()
+                ) {
+                    return false;
+                }
+
+                $eligible = $current
+                    && $this->canAttempt($current)
+                    && $this->credentialBinding->matchesSnapshot($current, $user)
+                    && $this->credentialBinding->matches($currentChallenge, $current)
+                    && $current->school_id === null
+                    && filled($current->email)
+                    && $current->email === $user->email
+                    && $current->first_login === $user->first_login
+                    && $current->temporary_password === $user->temporary_password
+                    && (string) $current->temporary_password_expires_at
+                        === (string) $user->temporary_password_expires_at
+                    && (string) $current->force_password_reset_at
+                        === (string) $user->force_password_reset_at
+                    && (
+                        ! $current->temporary_password
+                        || (
+                            $current->temporary_password_expires_at
+                            && ! $current->temporary_password_expires_at->isPast()
+                        )
+                    )
+                    && $currentChallenge->purpose === $challenge->purpose
+                    && hash_equals(
+                        $challenge->challenge_nonce_hash,
+                        $currentChallenge->challenge_nonce_hash
+                    )
+                    && hash_equals(
+                        $challenge->otp_hash,
+                        $currentChallenge->otp_hash
+                    )
+                    && ! $currentChallenge->isExpired();
+
+                if ($eligible) {
+                    try {
+                        $this->authContext->assertAccessible($current);
+                    } catch (Throwable) {
+                        $eligible = false;
+                    }
+                }
+
+                if (! $eligible) {
+                    $currentChallenge->forceFill([
+                        'consumed_at' => now(),
+                    ])->save();
+
+                    return false;
+                }
+
+                return true;
+            },
+            3
+        );
+
+        if (! $deliveryAccepted) {
+            $this->audit->record(
+                $request,
+                'platform_authentication_otp_delivery_rejected',
+                $user
+            );
+
+            throw new RuntimeException(
+                'Authentication failed.'
+            );
+        }
 
         $this->audit->record(
             $request,
@@ -328,10 +464,7 @@ class PlatformAuthenticationService
                 $otp,
                 $request
             ) {
-                $challenge = AuthenticationChallenge::query()
-                    ->whereKey($challengeId)
-                    ->lockForUpdate()
-                    ->first();
+                [$user, $challenge] = AuthenticationChallengeLocks::acquire($challengeId, true);
 
                 if (
                     ! $challenge
@@ -363,15 +496,18 @@ class PlatformAuthenticationService
                     ];
                 }
 
-                $user = User::query()
-                    ->with('role')
-                    ->whereKey($challenge->user_id)
-                    ->lockForUpdate()
-                    ->first();
-
                 if (
-                    ! $this->canAttempt($user)
+                    ! $user
+                    || ! $this->canAttempt($user)
                     || $user->school_id !== null
+                    || ! $this->credentialBinding->matches($challenge, $user)
+                    || (
+                        $user->temporary_password
+                        && (
+                            ! $user->temporary_password_expires_at
+                            || $user->temporary_password_expires_at->isPast()
+                        )
+                    )
                 ) {
                     return [
                         'type' => 'failed',
@@ -516,10 +652,7 @@ class PlatformAuthenticationService
                 true
             )
         ) {
-            if (
-                isset($result['user'])
-                && $result['user'] instanceof User
-            ) {
+            if (isset($result['user'])) {
                 $this->audit->record(
                     $request,
                     'platform_authentication_otp_failed',
@@ -578,12 +711,7 @@ class PlatformAuthenticationService
                 $newPassword,
                 $request
             ) {
-                $challenge = AuthenticationChallenge::query()
-                    ->whereKey(
-                        $challengeId
-                    )
-                    ->lockForUpdate()
-                    ->first();
+                [$user, $challenge] = AuthenticationChallengeLocks::acquire($challengeId, true);
 
                 if (
                     ! $challenge
@@ -607,17 +735,18 @@ class PlatformAuthenticationService
                     );
                 }
 
-                $user = User::query()
-                    ->with('role')
-                    ->whereKey(
-                        $challenge->user_id
-                    )
-                    ->lockForUpdate()
-                    ->first();
-
                 if (
-                    ! $this->canAttempt($user)
+                    ! $user
+                    || ! $this->canAttempt($user)
                     || $user->school_id !== null
+                    || ! $this->credentialBinding->matches($challenge, $user)
+                    || (
+                        $user->temporary_password
+                        && (
+                            ! $user->temporary_password_expires_at
+                            || $user->temporary_password_expires_at->isPast()
+                        )
+                    )
                 ) {
                     throw new RuntimeException(
                         'Activation failed.'
@@ -759,102 +888,153 @@ class PlatformAuthenticationService
     }
 
     private function issueSession(
-        User $user,
+        User $snapshot,
         Request $request
     ): array {
-        /*
-         * Reload so JWT claims use the latest auth_generation.
-         */
-        $user = User::query()
-            ->with('role')
-            ->findOrFail(
-                $user->id
-            );
+        return DB::transaction(
+            function () use ($snapshot, $request): array {
+                /*
+                 * A completed OTP or activation authorizes only the
+                 * credential state verified by that operation.
+                 *
+                 * Never issue a JWT using a newer credential generation
+                 * merely because the account was reloaded.
+                 */
+                $user = User::query()
+                    ->with('role')
+                    ->whereKey($snapshot->getKey())
+                    ->lockForUpdate()
+                    ->first();
 
-        $this->authContext->assertAccessible(
-            $user
-        );
+                if (
+                    ! $user
+                    || ! $this->canAttempt($user)
+                    || $user->school_id !== null
+                    || ! $this->credentialBinding->matchesSnapshot($user, $snapshot)
+                    || $user->first_login
+                    || $user->temporary_password
+                    || $user->force_password_reset_at !== null
+                ) {
+                    throw new RuntimeException('Authentication failed.');
+                }
 
-        $token = JWTAuth::fromUser(
-            $user
-        );
+                $this->authContext->assertAccessible(
+                    $user
+                );
 
-        $jti = $this->jwtIdentifier(
-            $token
-        );
+                try {
+                    JWTAuth::unsetToken();
+                    JWTAuth::customClaims([]);
+                    JWTAuth::manager()->setRefreshFlow(false)->customClaims([]);
+                    JWTAuth::factory()->setRefreshFlow(false)->customClaims([])->emptyClaims();
 
-        $deviceFingerprint = trim(
-            (string) $request->header(
-                'X-Device-Fingerprint'
-            )
-        );
+                    $token = JWTAuth::fromUser(
+                        $user
+                    );
 
-        $authenticationSession = AuthenticationSession::create([
-            'id' => (string) Str::uuid(),
+                    $jti = $this->jwtIdentifier(
+                        $token,
+                        $user
+                    );
+                } catch (Throwable $exception) {
+                    throw new RuntimeException(
+                        'Authentication failed.',
+                        0,
+                        $exception
+                    );
+                } finally {
+                    JWTAuth::unsetToken();
+                    JWTAuth::customClaims([]);
+                    JWTAuth::manager()->setRefreshFlow(false)->customClaims([]);
+                    JWTAuth::factory()->setRefreshFlow(false)->customClaims([])->emptyClaims();
+                }
 
-            'user_id' => $user->id,
+                $sessionFingerprint = app(
+                    PlatformSessionService::class
+                )->fingerprint($jti);
 
-            'school_id' => null,
-
-            'token_jti_hash' => $jti
-                ? $this->hmac(
-                    $jti
-                )
-                : null,
-
-            'device_fingerprint_hash' => $deviceFingerprint !== ''
-                    ? $this->hmac(
-                        $deviceFingerprint
+                $deviceFingerprint = trim(
+                    (string) $request->header(
+                        'X-Device-Fingerprint'
                     )
-                    : null,
+                );
 
-            'user_agent_summary' => Str::limit(
-                (string) $request->userAgent(),
-                255,
-                ''
-            ),
+                $authenticationSession = AuthenticationSession::create([
+                    'id' => (string) Str::uuid(),
 
-            'ip_hash' => $this->nullableHmac(
-                $request->ip()
-            ),
+                    'user_id' => $user->id,
 
-            'authenticated_at' => now(),
+                    'school_id' => null,
 
-            'last_seen_at' => now(),
+                    'token_jti_hash' => $sessionFingerprint,
 
-            'revoked_at' => null,
+                    'device_fingerprint_hash' => $deviceFingerprint !== ''
+                        ? $this->hmac(
+                            $deviceFingerprint
+                        )
+                        : null,
 
-            'revocation_reason' => null,
-        ]);
+                    'user_agent_summary' => Str::limit(
+                        (string) $request->userAgent(),
+                        255,
+                        ''
+                    ),
 
-        $user->forceFill([
-            'last_login' => now(),
-        ])->save();
+                    'ip_hash' => $this->nullableHmac(
+                        $request->ip()
+                    ),
 
-        $context = $this->authContext->resolve(
-            $user
+                    'authenticated_at' => now(),
+
+                    'last_seen_at' => now(),
+
+                    'revoked_at' => null,
+
+                    'revocation_reason' => null,
+                ]);
+
+                if (! $authenticationSession->exists
+                    || ! $authenticationSession->wasRecentlyCreated) {
+                    throw new RuntimeException(
+                        'Authentication failed.'
+                    );
+                }
+
+                if (! $user->forceFill([
+                    'last_login' => now(),
+                ])->save()) {
+                    throw new RuntimeException(
+                        'Authentication failed.'
+                    );
+                }
+
+                $context = $this->authContext->resolve(
+                    $user
+                );
+
+                return [
+                    'authenticated' => true,
+
+                    'activation_required' => false,
+
+                    'token' => $token,
+
+                    'token_type' => 'bearer',
+
+                    'expires_in' => (
+                        (int) config(
+                            'jwt.ttl',
+                            60
+                        )
+                    ) * 60,
+
+                    'session_id' => (string) $authenticationSession->id,
+
+                    'user' => $context,
+                ];
+            },
+            3
         );
-
-        return [
-            'authenticated' => true,
-
-            'activation_required' => false,
-
-            'token' => $token,
-
-            'token_type' => 'bearer',
-
-            'expires_in' => (
-                (int) config(
-                    'jwt.ttl',
-                    60
-                )
-            ) * 60,
-
-            'session_id' => (string) $authenticationSession->id,
-
-            'user' => $context,
-        ];
     }
 
     private function validateNewPassword(
@@ -969,34 +1149,13 @@ class PlatformAuthenticationService
     private function basicAccountStateAllowsAttempt(
         User $user
     ): bool {
-        return (bool) (
-            $user->active
-            && ! $user->is_deleted
-            && ! $user->suspended_at
-            && ! $user->account_locked_until?->isFuture()
-        );
+        return $this->accountLockout->canAttempt($user);
     }
 
     private function recordFailedPasswordAttempt(
         User $user
     ): void {
-        $attempts = (
-            (int) $user->failed_login_attempts
-        ) + 1;
-
-        $user->forceFill([
-            'failed_login_attempts' => $attempts,
-
-            'last_failed_login' => now(),
-
-            /*
-             * Temporary lock rather than attacker-triggerable
-             * permanent lockout.
-             */
-            'account_locked_until' => $attempts >= 5
-                ? now()->addMinutes(15)
-                : null,
-        ])->save();
+        $this->accountLockout->recordFailure($user);
     }
 
     private function requestMatchesChallenge(
@@ -1031,27 +1190,27 @@ class PlatformAuthenticationService
     }
 
     private function jwtIdentifier(
-        string $token
-    ): ?string {
-        try {
-            $payload = JWTAuth::setToken(
-                $token
-            )->getPayload();
+        string $token,
+        User $user
+    ): string {
+        $claims = AuthenticationJwtClaims::fromUnverifiedToken(
+            $token
+        );
 
-            $jti = $payload->get(
-                'jti'
-            );
+        AuthenticationJwtClaims::assertValidIdentity(
+            $claims
+        );
 
-            return filled($jti)
-                ? (string) $jti
-                : null;
-        } catch (Throwable) {
-            /*
-             * The session remains valid even if the JWT implementation
-             * does not expose a jti. The schema intentionally allows null.
-             */
-            return null;
-        }
+        JWTAuth::setToken(
+            $token
+        )->getPayload();
+
+        AuthenticationJwtClaims::assertMatchesUser(
+            $claims,
+            $user
+        );
+
+        return $claims['jti'];
     }
 
     private function hmac(

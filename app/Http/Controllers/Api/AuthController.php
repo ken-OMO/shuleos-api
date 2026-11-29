@@ -4,23 +4,35 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Http\Resources\AuthenticatedUserResource;
+use App\Models\School;
 use App\Models\User;
+use App\Services\Auth\AccountLockoutService;
 use App\Services\Auth\AuthContextService;
 use App\Services\Auth\AuthenticationAuditService;
+use App\Services\Auth\AuthenticationCredentialBindingService;
+use App\Services\Auth\AuthenticationJwtClaims;
+use App\Services\Auth\PlatformSessionService;
 use App\Services\Auth\SchoolAdminActivationService;
 use App\Services\Auth\SchoolLoginIdentityService;
+use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Auth\AuthenticationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
+use PHPOpenSourceSaver\JWTAuth\Exceptions\JWTException;
 use PHPOpenSourceSaver\JWTAuth\Facades\JWTAuth;
+use Symfony\Component\HttpKernel\Exception\ServiceUnavailableHttpException;
 use Throwable;
 
 class AuthController extends Controller
 {
     public function __construct(
         private AuthContextService $authContext,
+        private AccountLockoutService $accountLockout,
+        private AuthenticationCredentialBindingService $credentialBinding,
         private AuthenticationAuditService $audit,
         private SchoolAdminActivationService $activation,
     ) {}
@@ -90,7 +102,7 @@ class AuthController extends Controller
                     $user,
                     $request
                 );
-            } catch (\RuntimeException) {
+            } catch (ServiceUnavailableHttpException) {
                 $this->audit->record(
                     $request,
                     'authentication_first_login_activation_delivery_failed',
@@ -101,6 +113,14 @@ class AuthController extends Controller
                     'success' => false,
                     'message' => 'Account activation is temporarily unavailable.',
                 ], 503);
+            } catch (\RuntimeException) {
+                $this->audit->record(
+                    $request,
+                    'authentication_login_failed',
+                    $user
+                );
+
+                return $this->unauthenticated();
             }
 
             $this->audit->record(
@@ -116,16 +136,30 @@ class AuthController extends Controller
             ], 202);
         }
 
-        $user->forceFill([
-            'failed_login_attempts' => 0,
-            'account_locked_until' => null,
-            'last_login' => now(),
-        ])->save();
-        $this->audit->record($request, 'authentication_login_succeeded', $user);
+        $issued = $this->issueSchoolToken($request, $user, true);
 
-        $token = JWTAuth::fromUser($user);
+        if ($issued === null) {
+            $this->audit->record(
+                $request,
+                'authentication_login_failed',
+                $user
+            );
 
-        return $this->tokenResponse($request, $user, $token);
+            return $this->unauthenticated();
+        }
+
+        $this->audit->record(
+            $request,
+            'authentication_login_succeeded',
+            $issued['user']
+        );
+
+        return $this->tokenResponse(
+            $request,
+            $issued['user'],
+            $issued['token'],
+            $issued['safe_user']
+        );
     }
 
     public function verifyFirstLoginOtp(
@@ -289,14 +323,17 @@ class AuthController extends Controller
             $user
         );
 
-        $token = JWTAuth::fromUser(
-            $user
-        );
+        $issued = $this->issueSchoolToken($request, $user);
 
-        $safeUser = $this->safeUser(
-            $request,
-            $user
-        );
+        if ($issued === null) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Activation failed.',
+            ], 401);
+        }
+
+        $token = $issued['token'];
+        $safeUser = $issued['safe_user'];
 
         $tokenType = 'bearer';
         $expiresIn = (int) config(
@@ -349,10 +386,86 @@ class AuthController extends Controller
         ]);
     }
 
-    public function logout(): JsonResponse
+    public function logout(Request $request): JsonResponse
     {
         try {
-            JWTAuth::invalidate(JWTAuth::getToken());
+            $authenticated = $request->user();
+
+            if (! $authenticated instanceof User) {
+                return $this->unauthenticated();
+            }
+
+            $token = JWTAuth::getToken();
+
+            if ($token === null) {
+                return $this->unauthenticated();
+            }
+
+            $claims = AuthenticationJwtClaims::fromUnverifiedToken(
+                (string) $token
+            );
+
+            AuthenticationJwtClaims::assertValidIdentity($claims);
+
+            JWTAuth::setToken($token)->getPayload();
+
+            AuthenticationJwtClaims::assertMatchesUser(
+                $claims,
+                $authenticated
+            );
+
+            if ($authenticated->school_id === null) {
+                DB::transaction(function () use (
+                    $authenticated,
+                    $claims,
+                    $token
+                ): void {
+                    $user = User::query()
+                        ->whereKey($authenticated->getKey())
+                        ->whereNull('school_id')
+                        ->lockForUpdate()
+                        ->first();
+
+                    if (! $user) {
+                        throw new AuthenticationException('Unauthenticated.');
+                    }
+
+                    AuthenticationJwtClaims::assertMatchesUser(
+                        $claims,
+                        $user
+                    );
+
+                    $session = app(PlatformSessionService::class)
+                        ->requireActive(
+                            $user,
+                            $claims['jti'],
+                            true
+                        );
+
+                    $session->forceFill([
+                        'revoked_at' => now(),
+                        'revocation_reason' => 'logout',
+                    ]);
+
+                    if (! $session->save()) {
+                        throw new AuthenticationException('Unauthenticated.');
+                    }
+
+                    JWTAuth::setToken($token)->invalidate(false);
+                });
+            } else {
+                DB::transaction(function () use ($authenticated, $claims, $token): void {
+                    $user = User::query()
+                        ->whereKey($authenticated->getKey())
+                        ->where('school_id', $authenticated->school_id)
+                        ->lockForUpdate()
+                        ->firstOrFail();
+
+                    AuthenticationJwtClaims::assertMatchesUser($claims, $user);
+                    JWTAuth::setToken($token)->getPayload();
+                    JWTAuth::setToken($token)->invalidate(false);
+                });
+            }
 
             return response()->json([
                 'success' => true,
@@ -366,22 +479,239 @@ class AuthController extends Controller
     public function refresh(Request $request): JsonResponse
     {
         try {
-            $user = JWTAuth::parseToken()->authenticate();
-            if (! $user) {
+            JWTAuth::unsetToken();
+            JWTAuth::customClaims([]);
+            JWTAuth::manager()->setRefreshFlow(false)->customClaims([]);
+            JWTAuth::factory()->setRefreshFlow(false)->customClaims([])->emptyClaims();
+
+            JWTAuth::parseToken();
+
+            $token = JWTAuth::getToken();
+
+            // Reject malformed claims before vendor parsing.
+            $claims = AuthenticationJwtClaims::fromUnverifiedToken((string) $token);
+
+            AuthenticationJwtClaims::assertValidIdentity($claims);
+
+            // Verify the exact token before resolving any account.
+            JWTAuth::setToken($token)->getPayload();
+
+            $authenticated = JWTAuth::setToken($token)->authenticate();
+
+            if (! $authenticated instanceof User) {
                 return $this->unauthenticated();
             }
 
-            $newToken = JWTAuth::refresh(JWTAuth::getToken());
+            AuthenticationJwtClaims::assertMatchesUser($claims, $authenticated);
 
-            return $this->tokenResponse($request, $user, $newToken);
-        } catch (Throwable) {
+            $schoolId = $authenticated->school_id;
+
+            return DB::transaction(function () use (
+                $request,
+                $authenticated,
+                $token,
+                $claims,
+                $schoolId
+            ): JsonResponse {
+                $school = null;
+
+                if ($schoolId !== null) {
+                    $school = School::query()
+                        ->whereKey($schoolId)
+                        ->lockForUpdate()
+                        ->first();
+
+                    if ($school === null) {
+                        return $this->unauthenticated();
+                    }
+                }
+
+                $user = User::query()
+                    ->whereKey($authenticated->getKey())
+                    ->where('school_id', $schoolId)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (! $user) {
+                    return $this->unauthenticated();
+                }
+
+                AuthenticationJwtClaims::assertMatchesUser($claims, $user);
+
+                if ($user->requiresPasswordReset()
+                    || $user->temporaryPasswordExpired()) {
+                    return $this->unauthenticated();
+                }
+
+                $user->setRelation('school', $school);
+                $this->authContext->assertAccessible($user);
+
+                $platformSession = null;
+                $platformSessions = app(PlatformSessionService::class);
+
+                if ($user->school_id === null) {
+                    $platformSession = $platformSessions->requireActive(
+                        $user,
+                        $claims['jti'],
+                        true
+                    );
+                }
+
+                $safeUser = $this->safeUser($request, $user);
+                try {
+                    // Preserve only explicitly approved claims from the
+                    // verified token while resetting the payload collection.
+                    $refreshClaims = array_intersect_key(
+                        $claims,
+                        array_flip([
+                            'school_id',
+                            'role_id',
+                            'username',
+                            'auth_generation',
+                            'prv',
+                        ])
+                    );
+
+                    JWTAuth::customClaims($refreshClaims);
+
+                    $newToken = JWTAuth::setToken($token)->refresh(false, true);
+                } finally {
+                    JWTAuth::customClaims([]);
+                    JWTAuth::manager()->setRefreshFlow(false)->customClaims([]);
+                    JWTAuth::factory()->setRefreshFlow(false)->customClaims([])->emptyClaims();
+                }
+
+                if ($platformSession !== null) {
+                    $newClaims = AuthenticationJwtClaims::fromUnverifiedToken(
+                        $newToken
+                    );
+
+                    AuthenticationJwtClaims::assertValidIdentity($newClaims);
+
+                    JWTAuth::setToken($newToken)->getPayload();
+
+                    AuthenticationJwtClaims::assertMatchesUser(
+                        $newClaims,
+                        $user
+                    );
+
+                    if ($newClaims['jti'] === $claims['jti']) {
+                        throw new AuthenticationException('Unauthenticated.');
+                    }
+
+                    $platformSession->forceFill([
+                        'token_jti_hash' => $platformSessions->fingerprint(
+                            $newClaims['jti']
+                        ),
+                        'last_seen_at' => now(),
+                    ]);
+
+                    if (! $platformSession->save()) {
+                        throw new AuthenticationException('Unauthenticated.');
+                    }
+                }
+
+                return $this->tokenResponse($request, $user, $newToken, $safeUser);
+            });
+        } catch (JWTException|AuthenticationException|AuthorizationException) {
             return $this->unauthenticated();
         }
     }
 
-    private function tokenResponse(Request $request, User $user, string $token): JsonResponse
-    {
-        $safeUser = $this->safeUser($request, $user);
+    /**
+     * @return array{user: User, token: string, safe_user: array}|null
+     */
+    private function issueSchoolToken(
+        Request $request,
+        User $snapshot,
+        bool $recordSuccessfulLogin = false
+    ): ?array {
+        try {
+            return DB::transaction(function () use (
+                $request,
+                $snapshot,
+                $recordSuccessfulLogin
+            ): ?array {
+                if ($snapshot->school_id === null) {
+                    return null;
+                }
+
+                /*
+                 * Keep school availability and the authenticated account
+                 * stable until the JWT and safe response are prepared.
+                 */
+                $school = School::query()
+                    ->whereKey($snapshot->school_id)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (
+                    ! $school
+                    || ! $school->active
+                    || $school->is_deleted
+                    || in_array(
+                        $school->lifecycle_state,
+                        ['suspended', 'locked', 'archived'],
+                        true
+                    )
+                ) {
+                    return null;
+                }
+
+                $user = User::query()
+                    ->whereKey($snapshot->getKey())
+                    ->where('school_id', $snapshot->school_id)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (
+                    ! $user
+                    || ! $this->accountLockout->canAttempt($user)
+                    || ! $this->credentialBinding->matchesSnapshot($user, $snapshot)
+                    || $user->requiresPasswordReset()
+                    || $user->temporaryPasswordExpired()
+                ) {
+                    return null;
+                }
+
+                $user->setRelation('school', $school);
+
+                /*
+                 * Resolve tenant and role access before generating a JWT.
+                 * Never serialize a newly reloaded account after releasing
+                 * the issuance transaction's locks.
+                 */
+                $safeUser = $this->safeUser($request, $user);
+
+                if ($recordSuccessfulLogin) {
+                    $authenticatedUser = $this->accountLockout
+                        ->recordSuccessfulLogin($user);
+
+                    if ($authenticatedUser === null) {
+                        return null;
+                    }
+
+                    $user = $authenticatedUser;
+                }
+
+                return [
+                    'user' => $user,
+                    'token' => JWTAuth::fromUser($user),
+                    'safe_user' => $safeUser,
+                ];
+            }, 3);
+        } catch (AuthenticationException|AuthorizationException) {
+            return null;
+        }
+    }
+
+    private function tokenResponse(
+        Request $request,
+        User $user,
+        string $token,
+        ?array $safeUser = null
+    ): JsonResponse {
+        $safeUser ??= $this->safeUser($request, $user);
         $tokenType = 'bearer';
         $expiresIn = (int) config('jwt.ttl', 60) * 60;
 
@@ -407,21 +737,12 @@ class AuthController extends Controller
 
     private function canAttemptLogin(?User $user): bool
     {
-        return $user
-            && $user->active
-            && ! $user->is_deleted
-            && ! $user->suspended_at
-            && ! $user->account_locked_until?->isFuture();
+        return $this->accountLockout->canAttempt($user);
     }
 
     private function recordFailedAttempt(User $user): void
     {
-        $attempts = (int) $user->failed_login_attempts + 1;
-        $user->forceFill([
-            'failed_login_attempts' => $attempts,
-            'last_failed_login' => now(),
-            'account_locked_until' => $attempts >= 5 ? now()->addMinutes(15) : null,
-        ])->save();
+        $this->accountLockout->recordFailure($user);
     }
 
     private function unauthenticated(): JsonResponse

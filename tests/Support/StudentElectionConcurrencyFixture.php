@@ -59,6 +59,7 @@ final class StudentElectionConcurrencyFixture
                 'first_name' => 'Election',
                 'last_name' => 'Learner',
                 'active' => true,
+                'first_login' => false,
                 'is_deleted' => false,
             ]);
             DB::table('school_settings')->insert(['id' => (string) Str::uuid(), 'school_id' => $id['school'], 'learner_portal_enabled' => 1]);

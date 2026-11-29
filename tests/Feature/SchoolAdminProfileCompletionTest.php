@@ -9,11 +9,13 @@ use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use PHPOpenSourceSaver\JWTAuth\Facades\JWTAuth;
+use Tests\Support\Auth\AuthenticatesPlatformSessions;
 use Tests\Support\Database\MainSubscriptionBuilder;
 use Tests\TestCase;
 
 class SchoolAdminProfileCompletionTest extends TestCase
 {
+    use AuthenticatesPlatformSessions;
     use DatabaseTransactions;
 
     protected function setUp(): void
@@ -269,7 +271,7 @@ class SchoolAdminProfileCompletionTest extends TestCase
             'auth_generation' => 1,
         ]);
 
-        $token = JWTAuth::fromUser($user);
+        $token = $this->issueTrackedPlatformFixtureToken($user);
 
         $this
             ->withHeader(

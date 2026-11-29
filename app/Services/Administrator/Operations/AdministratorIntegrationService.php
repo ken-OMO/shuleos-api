@@ -37,8 +37,11 @@ class AdministratorIntegrationService
         }
         $plain = 'shuleos_'.Str::random(48);
         $id = (string) Str::uuid();
-        DB::table('administrator_api_keys')->insert(['id' => $id, 'school_id' => $scope['target_school_id'], 'scope_type' => $scope['operation_scope'], 'name' => strip_tags($data['name']), 'key_prefix' => substr($plain, 0, 15), 'key_hash' => hash('sha256', $plain), 'scopes' => json_encode($scopes), 'rate_limit' => min((int) ($data['rate_limit'] ?? 60), 1000), 'ip_restrictions' => json_encode($this->ips($data['ip_restrictions'] ?? [])), 'expires_at' => $data['expires_at'], 'created_by' => $user->id, 'created_at' => now(), 'updated_at' => now()]);
-        $this->audit->record($user, 'administrator_api_key_created', 'administrator_api_keys', $id, [], ['name' => strip_tags($data['name']), 'scope_type' => $scope['operation_scope'], 'scopes' => $scopes]);
+        DB::transaction(function () use ($user, $id, $scope, $data, $plain, $scopes): void {
+            $written = DB::table('administrator_api_keys')->insertOrIgnore(['id' => $id, 'school_id' => $scope['target_school_id'], 'scope_type' => $scope['operation_scope'], 'name' => strip_tags($data['name']), 'key_prefix' => substr($plain, 0, 15), 'key_hash' => hash('sha256', $plain), 'scopes' => json_encode($scopes), 'rate_limit' => min((int) ($data['rate_limit'] ?? 60), 1000), 'ip_restrictions' => json_encode($this->ips($data['ip_restrictions'] ?? [])), 'expires_at' => $data['expires_at'], 'created_by' => $user->id, 'created_at' => now(), 'updated_at' => now()]);
+            $this->requireWrite($written);
+            $this->audit->record($user, 'administrator_api_key_created', 'administrator_api_keys', $id, [], ['name' => strip_tags($data['name']), 'scope_type' => $scope['operation_scope'], 'scopes' => $scopes]);
+        });
 
         return $this->apiKeys($user, $id) + ['plaintext_key' => $plain, 'shown_once' => true];
     }
@@ -48,14 +51,14 @@ class AdministratorIntegrationService
         $key = (object) $this->apiKeys($user, $id);
         $key->scope_type === 'platform' ? $this->access->platform($user, 'manage_api_keys') : $this->access->school($user, 'manage_api_keys');
         if ($action === 'revoke') {
-            DB::table('administrator_api_keys')->where('id', $id)->update(['revoked_at' => now(), 'updated_at' => now()]);
-            $this->audit->record($user, 'administrator_api_key_revoked', 'administrator_api_keys', $id);
+            $this->updateCredential($user, 'administrator_api_keys', $id,
+                ['revoked_at' => now(), 'updated_at' => now()], 'administrator_api_key_revoked', $key);
 
             return $this->apiKeys($user, $id);
         }
         $plain = 'shuleos_'.Str::random(48);
-        DB::table('administrator_api_keys')->where('id', $id)->update(['key_prefix' => substr($plain, 0, 15), 'key_hash' => hash('sha256', $plain), 'revoked_at' => null, 'updated_at' => now()]);
-        $this->audit->record($user, 'administrator_api_key_rotated', 'administrator_api_keys', $id);
+        $this->updateCredential($user, 'administrator_api_keys', $id,
+            ['key_prefix' => substr($plain, 0, 15), 'key_hash' => hash('sha256', $plain), 'revoked_at' => null, 'updated_at' => now()], 'administrator_api_key_rotated', $key);
 
         return $this->apiKeys($user, $id) + ['plaintext_key' => $plain, 'shown_once' => true, 'previous_key_revoked' => true];
     }
@@ -88,13 +91,15 @@ class AdministratorIntegrationService
         if ($secret) {
             $values += ['secret_hash' => hash('sha256', $secret), 'secret_encrypted' => Crypt::encryptString($secret)];
         }
-        if ($existing) {
-            DB::table('administrator_webhooks')->where('id', $id)->update($values);
-        } else {
-            $id = (string) Str::uuid();
-            DB::table('administrator_webhooks')->insert($values + ['id' => $id, 'created_by' => $user->id, 'created_at' => now()]);
-        }
-        $this->audit->record($user, 'administrator_webhook_'.($existing ? 'updated' : 'created'), 'administrator_webhooks', $id, [], ['name' => strip_tags($data['name']), 'events' => $events, 'scope_type' => $scope['operation_scope']]);
+        $id ??= (string) Str::uuid();
+        DB::transaction(function () use ($user, $id, $existing, $values, $data, $events, $scope): void {
+            $table = DB::table('administrator_webhooks');
+            $written = $existing
+                ? $table->where('id', $id)->where('school_id', $existing->school_id)->where('scope_type', $existing->scope_type)->update($values)
+                : $table->insertOrIgnore($values + ['id' => $id, 'created_by' => $user->id, 'created_at' => now()]);
+            $this->requireWrite($written);
+            $this->audit->record($user, 'administrator_webhook_'.($existing ? 'updated' : 'created'), 'administrator_webhooks', $id, [], ['name' => strip_tags($data['name']), 'events' => $events, 'scope_type' => $scope['operation_scope']]);
+        });
 
         return $this->webhooks($user, $id) + ($existing ? [] : ['signing_secret' => $secret, 'shown_once' => true]);
     }
@@ -104,15 +109,32 @@ class AdministratorIntegrationService
         $webhook = (object) $this->webhooks($user, $id);
         $webhook->scope_type === 'platform' ? $this->access->platform($user, 'manage_webhooks') : $this->access->school($user, 'manage_webhooks');
         if ($action === 'disable') {
-            DB::table('administrator_webhooks')->where('id', $id)->update(['enabled' => false, 'updated_by' => $user->id, 'updated_at' => now()]);
+            $this->updateCredential($user, 'administrator_webhooks', $id,
+                ['enabled' => false, 'updated_by' => $user->id, 'updated_at' => now()], 'administrator_webhook_disabled', $webhook);
 
             return $this->webhooks($user, $id);
         }
         $secret = Str::random(48);
-        DB::table('administrator_webhooks')->where('id', $id)->update(['secret_hash' => hash('sha256', $secret), 'secret_encrypted' => Crypt::encryptString($secret), 'rotated_at' => now(), 'updated_by' => $user->id, 'updated_at' => now()]);
-        $this->audit->record($user, 'administrator_webhook_secret_rotated', 'administrator_webhooks', $id);
+        $this->updateCredential($user, 'administrator_webhooks', $id,
+            ['secret_hash' => hash('sha256', $secret), 'secret_encrypted' => Crypt::encryptString($secret), 'rotated_at' => now(), 'updated_by' => $user->id, 'updated_at' => now()], 'administrator_webhook_secret_rotated', $webhook);
 
         return $this->webhooks($user, $id) + ['signing_secret' => $secret, 'shown_once' => true];
+    }
+
+    private function updateCredential(User $user, string $table, string $id, array $changes, string $action, object $scope): void
+    {
+        DB::transaction(function () use ($user, $table, $id, $changes, $action, $scope): void {
+            $query = DB::table($table)->where('id', $id)->where('school_id', $scope->school_id)->where('scope_type', $scope->scope_type);
+            $this->requireWrite($query->update($changes));
+            $this->audit->record($user, $action, $table, $id);
+        });
+    }
+
+    private function requireWrite(int $written): void
+    {
+        if ($written !== 1) {
+            throw new \RuntimeException('Administrator integration mutation was not persisted.');
+        }
     }
 
     public function deliveries(User $user, string $id): mixed
