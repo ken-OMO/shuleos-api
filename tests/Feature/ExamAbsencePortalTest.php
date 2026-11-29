@@ -190,6 +190,8 @@ class ExamAbsencePortalTest extends LearningAreaResultTest
             ->create($schoolId, $context['learner']->id, []);
         $user = User::withoutGlobalScopes()->with('role')
             ->findOrFail($account['user']['id']);
+        // Result widgets are exercised after first-login setup is complete.
+        $user->forceFill(['first_login' => false])->saveOrFail();
 
         config(['jwt.secret' => str_repeat('assessment-http-test-', 4)]);
 
