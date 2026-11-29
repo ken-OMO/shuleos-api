@@ -21,6 +21,13 @@ class AdministratorOperationsService
 
     private const REPORTS = ['user_summary', 'role_permission_summary', 'school_setup_status', 'subscription_status', 'audit_summary', 'security_summary', 'device_summary', 'import_summary', 'module_readiness', 'system_health_summary'];
 
+    private const SCHOOL_LOGIN_REJECTION_EVENTS = [
+        'authentication_login_failed',
+        'authentication_login_access_unavailable',
+        'authentication_temporary_password_expired',
+        'authentication_first_login_activation_delivery_failed',
+    ];
+
     public function __construct(
         private AdministratorPortalAccessService $access,
         private AdministratorAuditService $audit,
@@ -49,7 +56,9 @@ class AdministratorOperationsService
     public function auditSummary(User $user): array
     {
         $schoolId = $this->access->require($user, 'view_admin_audit')['school_id'];
-        $base = DB::table('audit_logs')->where('school_id', $schoolId)->where('created_at', '>=', now()->subDays(30));
+        $now = now();
+        $base = DB::table('audit_logs')->where('school_id', $schoolId)
+            ->whereBetween('created_at', [$now->copy()->subDays(30), $now]);
 
         return [
             'range_days' => 30,
@@ -62,12 +71,14 @@ class AdministratorOperationsService
     public function security(User $user, string $view = 'summary'): mixed
     {
         $schoolId = $this->access->require($user, 'view_admin_security')['school_id'];
-        $locked = DB::table('users')->where('school_id', $schoolId)->where('is_deleted', false)->where('account_locked_until', '>', now());
+        $now = now();
+        $users = DB::table('users')->where('school_id', $schoolId)->where('is_deleted', false);
+        $locked = (clone $users)->where('account_locked_until', '>', $now);
         if ($view === 'locked-users') {
             return $locked->select('id', 'username', 'first_name', 'last_name', 'failed_login_attempts', 'account_locked_until')->limit(100)->get();
         }
         if ($view === 'logins') {
-            return DB::table('users')->where('school_id', $schoolId)->where('is_deleted', false)->select('id', 'username', 'last_login', 'last_failed_login', 'failed_login_attempts', 'account_locked_until')->latest('last_failed_login')->limit(100)->get();
+            return $users->select('id', 'username', 'last_login', 'last_failed_login', 'failed_login_attempts', 'account_locked_until')->latest('last_failed_login')->limit(100)->get();
         }
         if ($view === 'devices') {
             return $this->devices($user, []);
@@ -78,10 +89,13 @@ class AdministratorOperationsService
 
         return [
             'locked_users' => (clone $locked)->count(),
-            'failed_attempts_24h' => DB::table('users')->where('school_id', $schoolId)->where('last_failed_login', '>=', now()->subDay())->sum('failed_login_attempts'),
-            'password_resets_required' => DB::table('users')->where('school_id', $schoolId)->whereNotNull('force_password_reset_at')->count(),
+            'failed_attempts_24h' => DB::table('audit_logs')->where('school_id', $schoolId)
+                ->where('module', 'Authentication')->whereIn('action', self::SCHOOL_LOGIN_REJECTION_EVENTS)
+                ->whereBetween('created_at', [$now->copy()->subHours(24), $now])->count(),
+            'password_resets_required' => $users->where(fn ($query) => $query
+                ->whereNotNull('force_password_reset_at')->orWhere('first_login', true)->orWhere('temporary_password', true))->count(),
             'devices' => collect($this->deviceRows($schoolId))->count(),
-            'explanation' => 'Indicators use failed-attempt, lock, reset and revocation state only.',
+            'explanation' => 'The 24-hour total counts recorded school login rejections. Unattributed rejections and unavailable audit records are excluded. Lock and reset counts reflect current account state.',
         ];
     }
 
@@ -103,12 +117,20 @@ class AdministratorOperationsService
             if (! Schema::hasTable($table)) {
                 continue;
             }
-            $row = DB::table($table)->where('id', $id)->where('school_id', $schoolId)->first();
-            if ($row) {
-                DB::table($table)->where('id', $id)->update(['push_token_encrypted' => null, 'push_enabled' => false, 'revoked_at' => now(), 'updated_at' => now()]);
+            $result = DB::transaction(function () use ($table, $id, $schoolId, $role, $user): ?array {
+                $device = DB::table($table)->where('id', $id)->where('school_id', $schoolId);
+                if (! (clone $device)->lockForUpdate()->first()) {
+                    return null;
+                }
+                if ($device->update(['push_token_encrypted' => null, 'push_enabled' => false, 'revoked_at' => now(), 'updated_at' => now()]) !== 1) {
+                    throw new \RuntimeException('Administrator device revocation was not persisted.');
+                }
                 $this->audit->record($user, 'administrator_device_revoked', $table, $id, [], ['role' => $role]);
 
                 return ['id' => $id, 'role' => $role, 'revoked' => true];
+            });
+            if ($result !== null) {
+                return $result;
             }
         }
         abort(404);
@@ -336,7 +358,7 @@ class AdministratorOperationsService
     private function reportPreview(User $user, string $type): mixed
     {
         return match ($type) {
-            'user_summary' => DB::table('users')->join('roles', 'roles.id', '=', 'users.role_id')->where('users.school_id', $user->school_id)->selectRaw('roles.role_name, COUNT(*) AS total')->groupBy('roles.role_name')->pluck('total', 'roles.role_name'),
+            'user_summary' => DB::table('users')->join('roles', 'roles.id', '=', 'users.role_id')->where('users.school_id', $user->school_id)->where('users.is_deleted', false)->selectRaw('roles.role_name, COUNT(*) AS total')->groupBy('roles.role_name')->pluck('total', 'roles.role_name'),
             'audit_summary' => $this->auditSummary($user),
             'security_summary' => $this->security($user),
             'device_summary' => collect($this->deviceRows($user->school_id))->countBy('role'),
@@ -345,7 +367,11 @@ class AdministratorOperationsService
             'module_readiness' => $this->portal->modules($user),
             'system_health_summary' => $this->health($user),
             'import_summary' => DB::table('administrator_imports')->where('school_id', $user->school_id)->selectRaw('status, COUNT(*) AS total')->groupBy('status')->pluck('total', 'status'),
-            default => DB::table('roles')->leftJoin('users', 'users.role_id', '=', 'roles.id')->where(fn ($q) => $q->whereNull('roles.school_id')->orWhere('roles.school_id', $user->school_id))->selectRaw('roles.role_name, COUNT(users.id) AS users')->groupBy('roles.id', 'roles.role_name')->get(),
+            default => DB::table('roles')->leftJoin('users', fn ($join) => $join
+                ->on('users.role_id', '=', 'roles.id')
+                ->where('users.school_id', $user->school_id)->where('users.is_deleted', false))
+                ->where(fn ($q) => $q->whereNull('roles.school_id')->orWhere('roles.school_id', $user->school_id))
+                ->selectRaw('roles.role_name, COUNT(users.id) AS users')->groupBy('roles.id', 'roles.role_name')->get(),
         };
     }
 }

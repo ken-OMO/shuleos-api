@@ -41,10 +41,15 @@ class AdministratorRolePermissionService
     {
         $scope = $this->access->require($user, 'manage_school_roles');
         abort_if(Role::where('school_id', $scope['school_id'])->whereRaw('LOWER(role_name) = ?', [strtolower($name)])->exists(), 422, 'Role name already exists.');
-        $role = Role::create(['id' => (string) Str::uuid(), 'role_name' => strip_tags($name), 'school_id' => $scope['school_id'], 'system_role' => false, 'active' => true, 'created_at' => now()]);
-        $this->audit->record($user, 'administrator_role_created', 'roles', $role->id, [], ['role_name' => $role->role_name]);
+        return DB::transaction(function () use ($user, $scope, $name): Role {
+            $role = Role::create(['id' => (string) Str::uuid(), 'role_name' => strip_tags($name), 'school_id' => $scope['school_id'], 'system_role' => false, 'active' => true, 'created_at' => now()]);
+            if (! $role->fresh()) {
+                throw new \RuntimeException('Administrator role creation was not persisted.');
+            }
+            $this->audit->record($user, 'administrator_role_created', 'roles', $role->id, [], ['role_name' => $role->role_name]);
 
-        return $role;
+            return $role;
+        });
     }
 
     public function update(User $user, string $id, string $name): Role
@@ -52,11 +57,18 @@ class AdministratorRolePermissionService
         $this->access->require($user, 'manage_school_roles');
         $role = $this->role($user, $id);
         abort_if($role->system_role || ! $role->school_id, 409, 'System roles cannot be modified.');
-        $old = $role->role_name;
-        $role->update(['role_name' => strip_tags($name), 'updated_at' => now()]);
-        $this->audit->record($user, 'administrator_role_updated', 'roles', $role->id, ['role_name' => $old], ['role_name' => $role->role_name]);
+        return DB::transaction(function () use ($user, $role, $name): Role {
+            $role = Role::query()->whereKey($role->id)->where('school_id', $role->school_id)->lockForUpdate()->firstOrFail();
+            abort_if($role->system_role || ! $role->active, 409, 'Role cannot be modified.');
+            $old = $role->role_name;
+            $name = strip_tags($name);
+            if (! $role->update(['role_name' => $name, 'updated_at' => now()]) || $role->refresh()->role_name !== $name) {
+                throw new \RuntimeException('Administrator role mutation was not persisted.');
+            }
+            $this->audit->record($user, 'administrator_role_updated', 'roles', $role->id, ['role_name' => $old], ['role_name' => $role->role_name]);
 
-        return $role;
+            return $this->role($user, $role->id);
+        });
     }
 
     public function assign(User $user, string $id, array $permissionNames): Role

@@ -2350,7 +2350,7 @@ CREATE TABLE `user_roles` (
 
 CREATE TABLE `users` (
     `id` CHAR(36) NOT NULL,
-    `school_id` CHAR(36) NOT NULL,
+    `school_id` CHAR(36) NULL,
     `role_id` CHAR(36) NOT NULL,
     `username` VARCHAR(100) NOT NULL,
     `password_hash` TEXT NOT NULL,

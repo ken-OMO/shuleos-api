@@ -8,12 +8,14 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
 use PHPOpenSourceSaver\JWTAuth\Facades\JWTAuth;
+use Tests\Support\Auth\AuthenticatesPlatformSessions;
 use Tests\Support\Database\SchoolBuilder;
 use Tests\Support\Database\UserBuilder;
 use Tests\TestCase;
 
 class PlatformDashboardReadTest extends TestCase
 {
+    use AuthenticatesPlatformSessions;
     use DatabaseTransactions;
 
     private User $owner;
@@ -45,6 +47,15 @@ class PlatformDashboardReadTest extends TestCase
             }
         }
         $this->owner = $this->user((object) ['id' => null], $platformRole);
+        $this->owner->forceFill([
+            'email' => 'dashboard-owner-'.Str::uuid().'@example.test',
+            'password_hash' => bcrypt('Correct#Platform99'),
+            'first_login' => false,
+            'temporary_password' => false,
+            'temporary_password_expires_at' => null,
+            'force_password_reset_at' => null,
+            'mfa_enabled' => true,
+        ])->saveOrFail();
         $this->otherOwner = $this->user((object) ['id' => null], $platformRole);
         $this->admin = $this->user($this->school, $adminRole);
     }
@@ -68,6 +79,8 @@ class PlatformDashboardReadTest extends TestCase
 
     public function test_platform_alerts_include_only_open_global_rows_and_the_current_actors_state(): void
     {
+        $platformToken = $this->issuePlatformBusinessToken($this->owner, 'Correct#Platform99');
+
         $global = $this->alert(null, 'Platform-only notice');
         $closed = $this->alert(null, 'Closed platform notice', 'closed');
         $school = $this->alert($this->school->id, 'School Alpha private notice');
@@ -75,7 +88,7 @@ class PlatformDashboardReadTest extends TestCase
         foreach ([[$this->owner, 'acknowledged'], [$this->otherOwner, 'dismissed']] as [$user, $state]) {
             DB::table('administrator_alert_states')->insert(['id' => (string) Str::uuid(), 'alert_id' => $global, 'user_id' => $user->id, 'state' => $state, 'changed_at' => now()]);
         }
-        $response = $this->withToken(JWTAuth::fromUser($this->owner))->getJson('/api/admin/platform/alerts')->assertOk();
+        $response = $this->withToken($platformToken)->getJson('/api/admin/platform/alerts')->assertOk();
         $rows = collect($response->json('data'));
         $this->assertSame('acknowledged', $rows->firstWhere('id', $global)['user_state']);
         foreach ([$closed, $school, $foreign, 'School Alpha private notice', 'School Beta private notice'] as $private) {
@@ -93,11 +106,13 @@ class PlatformDashboardReadTest extends TestCase
 
     public function test_platform_tasks_ignore_school_providers_and_diagnostics_and_return_no_private_payloads(): void
     {
+        $platformToken = $this->issuePlatformBusinessToken($this->owner, 'Correct#Platform99');
+
         DB::table('administrator_provider_configurations')->delete();
         DB::table('administrator_diagnostic_runs')->delete();
         $this->provider('school', $this->school->id, 'school-provider-secret');
         $this->diagnostic('school', $this->otherSchool->id);
-        $first = $this->withToken(JWTAuth::fromUser($this->owner))->getJson('/api/admin/platform/tasks')->assertOk();
+        $first = $this->withToken($platformToken)->getJson('/api/admin/platform/tasks')->assertOk();
         $keys = array_column($first->json('data'), 'key');
         $this->assertNotContains('provider_secret_missing', $keys);
         $this->assertNotContains('provider_key_rotation_due', $keys);
@@ -108,7 +123,7 @@ class PlatformDashboardReadTest extends TestCase
         }
         $this->provider('platform', null, 'platform-provider-secret');
         $this->diagnostic('platform', null);
-        $response = $this->withToken(JWTAuth::fromUser($this->owner))->getJson('/api/admin/platform/tasks')->assertOk();
+        $response = $this->withToken($platformToken)->getJson('/api/admin/platform/tasks')->assertOk();
         $keys = array_column($response->json('data'), 'key');
         $this->assertContains('provider_secret_missing', $keys);
         $this->assertContains('provider_key_rotation_due', $keys);
@@ -126,46 +141,57 @@ class PlatformDashboardReadTest extends TestCase
         foreach (['tasks', 'alerts'] as $kind) {
             $this->withToken(JWTAuth::fromUser($this->admin))->getJson('/api/admin/platform/'.$kind)->assertForbidden();
         }
+        $this->flushHeaders();
+        $platformToken = $this->issuePlatformBusinessToken($this->owner, 'Correct#Platform99');
+
         foreach (['tasks', 'alerts'] as $kind) {
-            $this->withToken(JWTAuth::fromUser($this->owner))->getJson('/api/admin/'.$kind)->assertForbidden();
+            $this->withToken($platformToken)->getJson('/api/admin/'.$kind)->assertForbidden();
         }
     }
 
     public function test_platform_scope_cannot_be_selected_or_spoofed_with_school_inputs(): void
     {
+        $platformToken = $this->issuePlatformBusinessToken($this->owner, 'Correct#Platform99');
+
         foreach (['tasks', 'alerts'] as $kind) {
-            $this->withToken(JWTAuth::fromUser($this->owner))->getJson('/api/admin/platform/'.$kind.'?school_id='.$this->school->id)->assertStatus(422);
-            $this->withToken(JWTAuth::fromUser($this->owner))->withHeader('X-School-Id', $this->otherSchool->id)->getJson('/api/admin/platform/'.$kind)->assertStatus(422);
+            $this->withToken($platformToken)->getJson('/api/admin/platform/'.$kind.'?school_id='.$this->school->id)->assertStatus(422);
+            $this->withToken($platformToken)->withHeader('X-School-Id', $this->otherSchool->id)->getJson('/api/admin/platform/'.$kind)->assertStatus(422);
             $this->flushHeaders();
         }
     }
 
     public function test_each_platform_widget_requires_its_own_read_permission(): void
     {
+        $platformToken = $this->issuePlatformBusinessToken($this->owner, 'Correct#Platform99');
+
         foreach (['tasks', 'alerts'] as $kind) {
             $permission = DB::table('permissions')->where('permission_name', 'view_admin_'.$kind)->value('id');
             DB::table('role_permissions')->where('role_id', $this->owner->role_id)->where('permission_id', $permission)->delete();
-            $this->withToken(JWTAuth::fromUser($this->owner->fresh()))->getJson('/api/admin/platform/'.$kind)->assertForbidden();
+            $this->withToken($platformToken)->getJson('/api/admin/platform/'.$kind)->assertForbidden();
         }
     }
 
     public function test_platform_alert_reads_are_bounded(): void
     {
+        $platformToken = $this->issuePlatformBusinessToken($this->owner, 'Correct#Platform99');
+
         for ($i = 0; $i < 101; $i++) {
             $this->alert(null, 'Bounded platform notice '.$i);
         }
 
-        $this->withToken(JWTAuth::fromUser($this->owner))
+        $this->withToken($platformToken)
             ->getJson('/api/admin/platform/alerts')->assertOk()->assertJsonCount(100, 'data');
     }
 
     public function test_platform_administration_permission_is_required_in_addition_to_widget_reads(): void
     {
+        $platformToken = $this->issuePlatformBusinessToken($this->owner, 'Correct#Platform99');
+
         $permission = DB::table('permissions')->where('permission_name', 'access_platform_administration')->value('id');
         DB::table('role_permissions')->where('role_id', $this->owner->role_id)->where('permission_id', $permission)->delete();
 
         foreach (['tasks', 'alerts'] as $kind) {
-            $this->withToken(JWTAuth::fromUser($this->owner->fresh()))
+            $this->withToken($platformToken)
                 ->getJson('/api/admin/platform/'.$kind)->assertForbidden();
         }
     }

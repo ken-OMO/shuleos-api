@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Services\Administrator\AdministratorAuditService;
 use App\Services\Auth\SchoolAdminActivationService;
 use App\Services\Platform\SchoolAdminInvitationDelivery;
+use App\Services\Platform\SchoolAdminInvitationRecovery;
 use App\Services\School\SchoolSettingsProvisioningService;
 use App\Services\TeacherDuty\TeacherDutyOccurrenceCategoryProvisioningService;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
@@ -1123,6 +1124,34 @@ class PlatformSchoolOnboardingSecurityTest extends TestCase
         Mail::assertSent(SchoolAdminInvitationMail::class, function ($mail) use ($fresh) {
             return $mail->hasTo($fresh->email) && Hash::check($mail->temporaryPassword, $fresh->password_hash);
         });
+    }
+
+    public function test_auth008_reissue_consumes_the_pending_school_challenge(): void
+    {
+        Mail::fake();
+        $owner = $this->platformOwner();
+        $schoolId = $this->school();
+        $admin = $this->schoolAdmin($schoolId);
+        $admin->forceFill([
+            'first_login' => true,
+            'temporary_password' => true,
+            'temporary_password_expires_at' => now()->addHour(),
+            'force_password_reset_at' => now(),
+            'created_at' => now()->subMinutes(2),
+        ])->saveOrFail();
+        $admin->refresh();
+        $challenge = app(SchoolAdminActivationService::class)->begin(
+            $admin,
+            Request::create('/api/auth/login', 'POST', ['password' => 'Correct#Password99']),
+        );
+
+        $result = app(SchoolAdminInvitationRecovery::class)->resend($owner, $schoolId, $admin->id);
+
+        $this->assertSame($admin->id, $result['user_id']);
+        $this->assertSame($admin->auth_generation + 1, $admin->fresh()->auth_generation);
+        $this->assertNotSame($admin->password_hash, $admin->fresh()->password_hash);
+        $this->assertNotNull(DB::table('authentication_challenges')
+            ->where('id', $challenge['challenge_id'])->value('consumed_at'));
     }
 
     public function test_reinvitation_rejects_activated_accounts_without_resetting_passwords(): void

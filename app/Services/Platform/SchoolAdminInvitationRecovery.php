@@ -25,7 +25,7 @@ class SchoolAdminInvitationRecovery
 
         $payload = DB::transaction(function () use ($actor, $schoolId, $userId) {
             $school = School::query()->whereKey($schoolId)->where('active', true)
-                ->where('is_deleted', false)->firstOrFail();
+                ->where('is_deleted', false)->lockForUpdate()->firstOrFail();
             abort_unless(in_array($school->lifecycle_state, ['onboarding', 'trial', 'active', 'grace'], true), 409, 'School invitations are unavailable.');
 
             $user = User::query()->whereKey($userId)->where('school_id', $schoolId)

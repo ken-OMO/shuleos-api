@@ -16,6 +16,7 @@ use App\Core\Security\File\Validators\MagicNumberValidator;
 use App\Core\Security\File\Validators\MimeValidator;
 use App\Core\Security\File\Validators\OfficeDocumentValidator;
 use App\Core\Security\File\Validators\VirusScanner;
+use App\Services\Auth\PostgresJwtBlacklist;
 use App\Services\Communication\Providers\AfricasTalkingSmsProvider;
 use App\Services\Communication\Providers\FakeSmsProvider;
 use App\Services\Communication\Providers\LogEmailProvider;
@@ -36,6 +37,16 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
+        $this->app->extend('tymon.jwt.blacklist', function ($blacklist, $app) {
+            if (! $app['config']->get('jwt.postgres_blacklist', ! $app->environment('testing'))) {
+                return $blacklist;
+            }
+
+            return (new PostgresJwtBlacklist($app['tymon.jwt.provider.storage'], $app['db']->connection('pgsql')))
+                ->setGracePeriod($blacklist->getGracePeriod())
+                ->setRefreshTTL($blacklist->getRefreshTTL());
+        });
+
         $this->app->bind(VirusScannerInterface::class, function () {
             return app()->environment(['local', 'testing'])
                 ? new NullVirusScanner
