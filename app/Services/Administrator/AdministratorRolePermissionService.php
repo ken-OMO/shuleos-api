@@ -41,6 +41,7 @@ class AdministratorRolePermissionService
     {
         $scope = $this->access->require($user, 'manage_school_roles');
         abort_if(Role::where('school_id', $scope['school_id'])->whereRaw('LOWER(role_name) = ?', [strtolower($name)])->exists(), 422, 'Role name already exists.');
+
         return DB::transaction(function () use ($user, $scope, $name): Role {
             $role = Role::create(['id' => (string) Str::uuid(), 'role_name' => strip_tags($name), 'school_id' => $scope['school_id'], 'system_role' => false, 'active' => true, 'created_at' => now()]);
             if (! $role->fresh()) {
@@ -57,6 +58,7 @@ class AdministratorRolePermissionService
         $this->access->require($user, 'manage_school_roles');
         $role = $this->role($user, $id);
         abort_if($role->system_role || ! $role->school_id, 409, 'System roles cannot be modified.');
+
         return DB::transaction(function () use ($user, $role, $name): Role {
             $role = Role::query()->whereKey($role->id)->where('school_id', $role->school_id)->lockForUpdate()->firstOrFail();
             abort_if($role->system_role || ! $role->active, 409, 'Role cannot be modified.');

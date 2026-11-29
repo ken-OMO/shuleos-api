@@ -9,8 +9,8 @@ use App\Models\AuthenticationSession;
 use App\Models\User;
 use App\Services\Administrator\AdministratorPortalAccessService;
 use App\Services\Administrator\AdministratorUserService;
-use App\Services\Auth\AuthenticationJwtClaims;
 use App\Services\Auth\AuthenticationCredentialBindingService;
+use App\Services\Auth\AuthenticationJwtClaims;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
@@ -234,8 +234,7 @@ class AuthenticationConcurrencyTest extends TestCase
     #[TestWith(['platform', false, 'activation', 'binding'])]
     public function test_challenge_flows_lock_user_first_and_recheck_expiry(
         string $tenant, bool $expire, string $purpose, ?string $change = null
-    ): void
-    {
+    ): void {
         $user = $this->createFixture($tenant, 0);
         $before = now()->startOfSecond();
         $user->forceFill([
@@ -293,6 +292,7 @@ class AuthenticationConcurrencyTest extends TestCase
                 if ($mutation !== []) {
                     DB::statement("SET LOCAL lock_timeout = '2s'");
                     DB::table('authentication_challenges')->where('id', $challenge->id)->update($mutation);
+
                     return;
                 }
                 if ($expire) {

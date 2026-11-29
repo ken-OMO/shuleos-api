@@ -1,8 +1,8 @@
 <?php
 
+use App\Services\Auth\PostgresJwtBlacklist;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
-use App\Services\Auth\PostgresJwtBlacklist;
 use PHPOpenSourceSaver\JWTAuth\Exceptions\TokenBlacklistedException;
 use PHPOpenSourceSaver\JWTAuth\Manager;
 use PHPOpenSourceSaver\JWTAuth\Token;

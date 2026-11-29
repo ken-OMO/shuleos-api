@@ -11,13 +11,15 @@ use App\Services\Platform\PlatformAuthenticationService;
 use App\Services\Platform\PlatformOwnerPasswordRecovery;
 use App\Services\Platform\SchoolAdminInvitationRecovery;
 use Carbon\Carbon;
-use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Contracts\Http\Kernel as HttpKernel;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
+use PHPOpenSourceSaver\JWTAuth\Manager;
+use PHPOpenSourceSaver\JWTAuth\Token;
 
 require dirname(__DIR__, 2).'/vendor/autoload.php';
 
@@ -313,8 +315,8 @@ try {
         DB::beginTransaction();
         try {
             if ($operation === 'invalidate') {
-                $manager = $app->make(\PHPOpenSourceSaver\JWTAuth\Manager::class);
-                $token = new \PHPOpenSourceSaver\JWTAuth\Token($payload['token']);
+                $manager = $app->make(Manager::class);
+                $token = new Token($payload['token']);
                 $claims = $manager->decode($token, false);
                 $manager->invalidate($token);
                 $effectiveAt = DB::table('public.jwt_revocations')

@@ -43,7 +43,7 @@ Artisan::command('auth:audit-replay {--limit=100}', function (AuthenticationAudi
 
     try {
         $result = $recovery->replay($limit);
-    } catch (\Throwable) {
+    } catch (Throwable) {
         $this->error('Authentication audit replay unavailable.');
 
         return 1;

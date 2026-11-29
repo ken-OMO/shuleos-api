@@ -3,12 +3,33 @@
 namespace Tests\Support\Auth;
 
 use App\Mail\PlatformLoginOtpMail;
+use App\Models\AuthenticationSession;
 use App\Models\User;
+use App\Services\Auth\PlatformSessionService;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
+use PHPOpenSourceSaver\JWTAuth\Facades\JWTAuth;
 
 trait AuthenticatesPlatformSessions
 {
+    protected function issueTrackedPlatformFixtureToken(User $user): string
+    {
+        $this->assertNull($user->school_id);
+        $token = JWTAuth::fromUser($user);
+        $jti = JWTAuth::setToken($token)->getPayload()['jti'];
+        $this->assertIsString($jti);
+        AuthenticationSession::create([
+            'id' => (string) Str::uuid(),
+            'user_id' => $user->id,
+            'token_jti_hash' => app(PlatformSessionService::class)->fingerprint($jti),
+            'authenticated_at' => now(),
+            'last_seen_at' => now(),
+        ]);
+        JWTAuth::unsetToken();
+
+        return $token;
+    }
+
     protected function issuePlatformBusinessToken(User $user, string $password): string
     {
         $this->assertNull($user->school_id);
