@@ -1797,7 +1797,6 @@ class AdministratorPortalPhaseOneTest extends TestCase
         $this->assertEmpty($settings['write'] ?? null);
 
         $schoolId = (string) Str::uuid();
-        $roleId = '66331d50-266f-456a-9e06-f3285624d7ca';
         $actorId = (string) Str::uuid();
         $targetId = (string) Str::uuid();
 
@@ -1840,7 +1839,6 @@ class AdministratorPortalPhaseOneTest extends TestCase
             $this->assertCount(3, $permissions);
 
             $sharedRole = $secondary->table('roles')
-                ->where('id', $roleId)
                 ->where('role_name', 'School Admin')
                 ->whereNull('school_id')
                 ->where('system_role', true)
@@ -1848,6 +1846,7 @@ class AdministratorPortalPhaseOneTest extends TestCase
                 ->first();
 
             $this->assertNotNull($sharedRole);
+            $roleId = $sharedRole->id;
 
             $sharedGrants = $secondary->table('role_permissions')
                 ->where('role_id', $roleId)
