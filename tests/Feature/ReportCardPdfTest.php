@@ -514,6 +514,7 @@ class ReportCardPdfTest extends ReportCardTest
             ->create($context['exam']->school_id, $context['learner']->id, []);
         $user = User::withoutGlobalScopes()->with('role')
             ->findOrFail($account['user']['id']);
+        $user->forceFill(['first_login' => false])->saveOrFail();
 
         config(['jwt.secret' => str_repeat('assessment-http-test-', 4)]);
         foreach (['access_learner_portal', 'view_own_report_cards'] as $name) {

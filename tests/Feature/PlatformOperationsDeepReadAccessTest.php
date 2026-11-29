@@ -9,10 +9,12 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use PHPOpenSourceSaver\JWTAuth\Facades\JWTAuth;
 use RuntimeException;
+use Tests\Support\Auth\AuthenticatesPlatformSessions;
 use Tests\TestCase;
 
 class PlatformOperationsDeepReadAccessTest extends TestCase
 {
+    use AuthenticatesPlatformSessions;
     use DatabaseTransactions;
 
     private string $platformRoleId;
@@ -41,7 +43,7 @@ class PlatformOperationsDeepReadAccessTest extends TestCase
 
     public function test_platform_owner_can_access_deep_read_only_platform_operations(): void
     {
-        $token = JWTAuth::fromUser(
+        $token = $this->issueTrackedPlatformFixtureToken(
             $this->platformOwner()
         );
 
@@ -203,6 +205,7 @@ class PlatformOperationsDeepReadAccessTest extends TestCase
                 Str::random(10)
             ).'@example.test',
             'active' => true,
+            'first_login' => false,
             'is_deleted' => false,
         ]);
     }
@@ -223,6 +226,7 @@ class PlatformOperationsDeepReadAccessTest extends TestCase
                 Str::random(10)
             ).'@example.test',
             'active' => true,
+            'first_login' => false,
             'is_deleted' => false,
         ]);
     }

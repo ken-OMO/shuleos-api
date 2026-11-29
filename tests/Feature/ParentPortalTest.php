@@ -937,8 +937,11 @@ class ParentPortalTest extends TestCase
         $account = app(LearnerAccountService::class)
             ->create($this->id['school'], $this->id['learner1'], []);
 
-        return User::withoutGlobalScopes()->with('role')
+        $user = User::withoutGlobalScopes()->with('role')
             ->findOrFail($account['user']['id']);
+        $user->forceFill(['first_login' => false])->saveOrFail();
+
+        return $user;
     }
 
     public function test_notifications_and_announcements_are_tenant_and_user_scoped(): void
